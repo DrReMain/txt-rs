@@ -1,9 +1,11 @@
 /target
 **/dist
 
+*.log
+
+.DS_Store
+.vscode/settings.json
+
 /plan/
 /tmp/
 /sample/
-
-*.log
-.DS_Store
