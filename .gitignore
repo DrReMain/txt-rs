@@ -1,0 +1,9 @@
+/target
+**/dist
+
+/plan/
+/tmp/
+/sample/
+
+*.log
+.DS_Store

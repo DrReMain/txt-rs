@@ -1,0 +1,9 @@
+[package]
+name = "txt_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = ""
+
+[dependencies]
+thiserror.workspace = true
