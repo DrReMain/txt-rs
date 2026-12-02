@@ -1,0 +1,13 @@
+[package]
+name = "txt_layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = ""
+
+[dependencies]
+cosmic-text.workspace = true
+txt_doc.workspace = true
+
+[dev-dependencies]
+txt_core.workspace = true
