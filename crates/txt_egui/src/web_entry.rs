@@ -19,7 +19,7 @@ pub async fn start() -> Result<(), JsValue> {
         .start(
             canvas,
             eframe::WebOptions::default(),
-            Box::new(|_cc| Ok(Box::new(crate::app::TxtApp))),
+            Box::new(|_cc| Ok(Box::new(crate::app::TxtApp::default()))),
         )
         .await
 }

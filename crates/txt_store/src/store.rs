@@ -11,6 +11,7 @@ use crate::error::StoreError;
 use crate::library::{LIBRARY_VERSION, Library, LoadReport};
 use crate::meta::BookMeta;
 use crate::paths::StoragePaths;
+use crate::state::{Progress, STATE_VERSION, Settings};
 
 /// 单本上限：1 亿字节（含）。超了不读、直接拒，避免无意义的 IO。
 pub const MAX_IMPORT_BYTES: u64 = 100_000_000;
@@ -97,7 +98,6 @@ impl Storage {
         write_atomically(&path, text.as_bytes())
     }
 
-    /// 导入一个外部文件：只读一次，之后一切读取都走副本。
     /// 导入一个外部文件：只读一次，之后一切读取都走副本。
     pub fn import_file(&self, source: &Path) -> Result<ImportOutcome, StoreError> {
         let meta = fs::metadata(source).map_err(|error| StoreError::Io {
@@ -271,6 +271,67 @@ impl Storage {
         })
     }
 
+    /// 删掉一本书的副本与缓存。
+    ///
+    /// 顺序是"先摘清单、再删目录"：清单指向不存在的目录会让书库直接崩，反过来只会剩一个
+    /// 无人引用的目录，下次导入同一文件时还能当残骸清掉。所以宁可有残留目录。
+    pub fn delete_book(&self, id: &BookId) -> Result<DeleteOutcome, StoreError> {
+        let mut library = self.load_library()?.library;
+        let listed = library.books.iter().position(|entry| entry.id == id.as_str());
+
+        if let Some(index) = listed {
+            library.books.remove(index);
+            self.save_library(&library)?;
+        }
+
+        let payload = self.remove_payload(id)?;
+        // 缓存清不掉不算删除失败：正文已经没了，缓存只是可重建的垃圾。
+        let _ = fs::remove_dir_all(self.paths.cache_books().join(id.as_str()));
+
+        Ok(DeleteOutcome {
+            listed: listed.is_some(),
+            payload,
+        })
+    }
+
+    /// 读设置。文件缺失或坏掉都回默认——界面偏好不值得为它报错。
+    pub fn load_settings(&self) -> Settings {
+        read_state(&self.paths.settings()).unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
+        self.write_state(&self.paths.settings(), settings)
+    }
+
+    /// 读进度。同样的道理：坏掉就当没读过，不打扰用户。
+    pub fn load_progress(&self) -> Progress {
+        read_state::<Progress>(&self.paths.progress())
+            .filter(|progress| progress.version <= STATE_VERSION)
+            .unwrap_or_else(Progress::empty)
+    }
+
+    pub fn save_progress(&self, progress: &Progress) -> Result<(), StoreError> {
+        self.write_state(&self.paths.progress(), progress)
+    }
+
+    fn write_state<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), StoreError> {
+        let text = serde_json::to_string_pretty(value).map_err(|source| StoreError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::other(source),
+        })?;
+        write_atomically(path, text.as_bytes())
+    }
+
+    /// 删 `books/<id>`，目录本来就不在也算成功。
+    fn remove_payload(&self, id: &BookId) -> Result<bool, StoreError> {
+        let dir = self.paths.book(id);
+        if !dir.exists() {
+            return Ok(false);
+        }
+        remove_dir(&dir)?;
+        Ok(true)
+    }
+
     /// 把坏文件挪到旁边，让"用户数据没被静默删掉"这件事成立。
     fn recover(&self, path: &Path) -> Result<LoadReport, StoreError> {
         let backup = next_free(self.paths.data(), "library.json.corrupt");
@@ -292,6 +353,14 @@ impl Storage {
 pub enum ImportOutcome {
     Created { id: BookId, bytes: u64 },
     Existing { id: BookId },
+}
+
+/// 删除结果：`listed` 说清单里原本有没有它，`payload` 说副本目录是不是真被删掉了。
+/// 两个都 false 表示本来就什么都没有，调用方可以当作已经删完。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeleteOutcome {
+    pub listed: bool,
+    pub payload: bool,
 }
 
 fn ensure_dir(path: &Path) -> Result<(), StoreError> {
@@ -401,6 +470,12 @@ fn remove_dir(path: &Path) -> Result<(), StoreError> {
         path: path.display().to_string(),
         source,
     })
+}
+
+/// 读一份 JSON 状态文件。缺失、读不出来、解析失败一律 `None`。
+fn read_state<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// `xxx.tmp` → `xxx`：同目录 rename，原子且不留中间态。

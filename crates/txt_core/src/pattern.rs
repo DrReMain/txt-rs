@@ -145,25 +145,25 @@ mod tests {
 
     #[test]
     fn tight_style_without_separator() {
-        let c = one("第1章校花的表白").expect("应为候选");
+        let c = one("第1章桃园结义").expect("应为候选");
 
         assert_eq!(c.pattern, Separator::Tight);
         assert_eq!(c.number, 1);
         assert_eq!(c.unit, Unit::Zhang);
-        assert_eq!(c.title, "校花的表白");
+        assert_eq!(c.title, "桃园结义");
     }
 
     #[test]
     fn tab_space_colon_styles() {
         assert_eq!(
-            one("第1章\t系统里进脏东西了？").unwrap().pattern,
+            one("第1章\t风雪山神庙").unwrap().pattern,
             Separator::Tab
         );
         assert_eq!(one("第 12 章 空白").unwrap().pattern, Separator::Space);
-        assert_eq!(one("第1章：爱支付").unwrap().pattern, Separator::Colon);
+        assert_eq!(one("第1章：舌战群儒").unwrap().pattern, Separator::Colon);
         assert_eq!(
-            one("第2章：支付方式：舌吻一分钟").unwrap().title,
-            "支付方式：舌吻一分钟"
+            one("第2章：三顾茅庐：隆中对").unwrap().title,
+            "三顾茅庐：隆中对"
         );
     }
 
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn rejects_non_headings() {
         assert!(one("他走进门，看见第1章的书").is_none());
-        assert!(one("第1章校花的表白，他很喜欢。").is_none());
+        assert!(one("第1章桃园结义，他读了三遍。").is_none());
         assert!(one("“第1章”").is_none());
         assert!(one("第1集 前传").is_none());
         assert!(one("第1章").is_some());

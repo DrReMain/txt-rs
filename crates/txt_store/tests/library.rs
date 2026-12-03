@@ -23,22 +23,24 @@ fn storage(root: &Path) -> Storage {
     Storage::open_at(StoragePaths::at(root.join("data"), root.join("cache"))).unwrap()
 }
 
+/// 条目里的书名、章数、字节数都是编的，取值来自公版名著。
+/// 不得改用 `sample/` 下真实作品的书名或它的真实章数/体积——那些数据也是有版权的物料。
 fn sample() -> Library {
     Library {
         version: LIBRARY_VERSION,
         books: vec![
             BookEntry {
                 id: "b1".into(),
-                title: "国王游戏".into(),
-                chapters: 158,
-                bytes: 1_472_682,
+                title: "红楼梦".into(),
+                chapters: 120,
+                bytes: 1_086_400,
                 imported_at: 1_767_000_000,
             },
             BookEntry {
                 id: "b2".into(),
-                title: "刚上大学".into(),
-                chapters: 1818,
-                bytes: 11_530_823,
+                title: "西游记".into(),
+                chapters: 100,
+                bytes: 902_300,
                 imported_at: 1_767_000_100,
             },
         ],

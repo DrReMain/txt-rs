@@ -61,6 +61,10 @@ impl StoragePaths {
         self.data.join("settings.json")
     }
 
+    pub fn progress(&self) -> PathBuf {
+        self.data.join("progress.json")
+    }
+
     pub fn book(&self, id: &BookId) -> PathBuf {
         self.books().join(id.as_str())
     }

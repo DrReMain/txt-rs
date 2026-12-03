@@ -21,7 +21,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "txt-rs",
         options,
-        Box::new(|_cc| Ok(Box::new(txt_egui::app::TxtApp))),
+        Box::new(|_cc| Ok(Box::new(txt_egui::app::TxtApp::default()))),
     )
 }
 

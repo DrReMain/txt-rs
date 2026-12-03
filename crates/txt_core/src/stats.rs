@@ -109,14 +109,6 @@ impl Stats {
         }
         (1..=max).filter(|n| !present[*n]).count()
     }
-
-    pub fn average_title_chars(&self, headings: &[Heading]) -> f64 {
-        if headings.is_empty() {
-            return 0.0;
-        }
-        let sum: usize = headings.iter().map(|h| h.title_chars).sum();
-        sum as f64 / headings.len() as f64
-    }
 }
 
 #[cfg(test)]

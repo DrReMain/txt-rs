@@ -24,6 +24,9 @@ postcard = { version = "1", features = ["alloc"] }
 cosmic-text = "0.19"
 
 eframe = "0.38"
+rfd = "0.15"
 
 txt_core = { path = "crates/txt_core" }
 txt_doc = { path = "crates/txt_doc" }
+txt_layout = { path = "crates/txt_layout" }
+txt_store = { path = "crates/txt_store" }
