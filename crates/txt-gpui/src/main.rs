@@ -46,6 +46,7 @@ fn load_bundled_fonts(cx: &mut App) {
 
 fn open_root(cx: &mut App) {
     load_bundled_fonts(cx);
+    chrome::install_app_menu(cx);
 
     let options = chrome::window_options(cx);
     cx.open_window(options, |_window, cx| cx.new(|_cx| Root))

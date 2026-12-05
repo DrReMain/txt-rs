@@ -26,6 +26,13 @@ mod web;
 #[cfg(target_family = "wasm")]
 pub use web::{titlebar, window_options};
 
+#[cfg(target_os = "macos")]
+pub(crate) fn install_app_menu(cx: &mut App) {
+    macos::install_app_menu(cx);
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn install_app_menu(_cx: &mut App) {}
+
 const WINDOW_W: f32 = 1280.;
 const WINDOW_H: f32 = 720.;
 const MIN_W: f32 = 720.;
