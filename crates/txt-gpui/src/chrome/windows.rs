@@ -31,6 +31,7 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
 pub fn titlebar(window: &Window) -> impl IntoElement {
     div()
         .id("titlebar")
+        .debug_selector(|| "titlebar".into())
         .h(px(TITLEBAR_H))
         .w_full()
         .flex()
@@ -89,6 +90,7 @@ fn caption_button(
     div()
         .group(id)
         .id(id)
+        .debug_selector(move || id.into())
         .occlude()
         .flex_none()
         .w(px(BTN_W))
@@ -109,4 +111,57 @@ fn caption_button(
                 .text_color(normal_fg)
                 .group_hover(id, |s| s.text_color(rgb(0xffffff))),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, Render, TestAppContext, VisualTestContext, div, px, size};
+
+    use super::*;
+
+    struct TitlebarOnly;
+
+    impl Render for TitlebarOnly {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(titlebar(window))
+        }
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() <= 1.0,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    // 标题栏里三个按钮的位置与尺寸是设计稿定死的外壳参数：
+    // 46 宽、40 高、从右边缘起依次 close / max / min。
+    #[gpui::test]
+    fn caption_buttons_are_pinned_to_the_right_edge(cx: &mut TestAppContext) {
+        const W: f32 = 1280.;
+        let handle = cx.open_window(size(px(W), px(720.)), |_window, _cx| TitlebarOnly);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        let titlebar = cx.debug_bounds("titlebar").expect("titlebar not drawn");
+        assert_close(titlebar.size.height.into(), TITLEBAR_H);
+
+        let close = cx.debug_bounds("win-close").expect("close button missing");
+        let max = cx.debug_bounds("win-max").expect("max button missing");
+        let min = cx.debug_bounds("win-min").expect("min button missing");
+
+        for (name, bounds) in [("min", min), ("max", max), ("close", close)] {
+            assert_close(bounds.size.width.into(), BTN_W);
+            assert_close(bounds.size.height.into(), TITLEBAR_H);
+            assert_close(bounds.origin.y.into(), 0.);
+            assert!(f32::from(bounds.size.width) > 0., "{name} collapsed");
+        }
+
+        // 从右往左排：close 贴右边缘
+        assert_close(
+            (close.origin.x + close.size.width).into(),
+            f32::from(titlebar.origin.x) + W,
+        );
+        assert!(min.origin.x < max.origin.x && max.origin.x < close.origin.x);
+    }
 }
