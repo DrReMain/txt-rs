@@ -1,0 +1,13 @@
+[build]
+filehash = false
+
+[watch]
+watch = ["src", "assets", "index.html", "Cargo.toml"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8081
+open = false
+
+# WebGPU 与 SharedArrayBuffer 必须开跨源隔离，缺了这两个头 gpui 起不来
+headers = { "Cross-Origin-Embedder-Policy" = "require-corp", "Cross-Origin-Opener-Policy" = "same-origin" }
