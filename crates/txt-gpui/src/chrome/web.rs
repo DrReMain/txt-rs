@@ -6,7 +6,7 @@
 // canvas 初始化的那一帧由 index.html 的 body 背景色兜底，那个值必须与
 // theme::tokens::NEAR_BLACK 一致，否则首帧会闪一下别的深色。
 
-use gpui::{App, Window, WindowBounds, WindowOptions, div, prelude::*, px};
+use gpui::{AnyElement, App, Window, WindowBounds, WindowOptions, div, prelude::*, px};
 
 use super::{centered_bounds, min_size};
 
@@ -20,7 +20,7 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
     }
 }
 
-pub fn titlebar(_window: &Window) -> impl IntoElement {
+pub fn titlebar(_window: &Window) -> AnyElement {
     // 占 0 高度，让 Root 的 flex_col 结构在三个平台保持一致
-    div().h(px(0.)).w_full()
+    div().h(px(0.)).w_full().into_any_element()
 }

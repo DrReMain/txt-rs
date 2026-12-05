@@ -21,6 +21,7 @@ impl Render for Root {
             .size_full()
             .flex()
             .flex_col()
+            .bg(theme.bg)
             .font_family(FONT_FAMILY)
             // 标题栏在 Windows / macOS 上是自绘的，在 Web 上是 0 高度
             .child(chrome::titlebar(window))

@@ -1,8 +1,11 @@
-/target/
+/.vscode/
+/.idea/
+
 /tmp/
 /plan/
-/.vscode/
 /sample/
+
+/target/
 dist/
 *.idx
 *.pdb

@@ -3,8 +3,8 @@
 // 拖动、双击最大化、Win11 贴靠布局都由系统完成，不需要自己模拟。
 
 use gpui::{
-    App, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowOptions, div, prelude::*, px, svg,
+    AnyElement, App, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowOptions, div, prelude::*, px, svg,
 };
 
 use crate::theme::{self, Theme};
@@ -29,7 +29,7 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
     }
 }
 
-pub fn titlebar(window: &Window) -> impl IntoElement {
+pub fn titlebar(window: &Window) -> AnyElement {
     let theme = theme::shell();
 
     div()
@@ -83,6 +83,7 @@ pub fn titlebar(window: &Window) -> impl IntoElement {
                     theme,
                 )),
         )
+        .into_any_element()
 }
 
 fn caption_button(

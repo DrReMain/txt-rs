@@ -5,7 +5,7 @@
 // 它只在 Windows 上是空函数。
 
 use gpui::{
-    App, KeyBinding, Menu, MenuItem, MouseButton, TitlebarOptions, Window,
+    AnyElement, App, KeyBinding, Menu, MenuItem, MouseButton, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, point, prelude::*, px,
 };
 
@@ -32,11 +32,11 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
     }
 }
 
-pub fn titlebar(window: &Window) -> impl IntoElement {
+pub fn titlebar(window: &Window) -> AnyElement {
     let theme = theme::shell();
 
     if window.is_fullscreen() {
-        return div().h(px(0.)).w_full();
+        return div().h(px(0.)).w_full().into_any_element();
     }
 
     div()
@@ -60,6 +60,7 @@ pub fn titlebar(window: &Window) -> impl IntoElement {
             window.start_window_move();
         })
         .child(brand())
+        .into_any_element()
 }
 
 // 将来往这条栅栏里加按钮时，macOS 与 Windows 的处理方式完全不同：
