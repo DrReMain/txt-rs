@@ -26,8 +26,9 @@
         margin: 0;
         height: 100%;
         overflow: hidden;
-        /* 和桌面端一致：底色先给深色，避免首帧白闪 */
-        background: #1a1a1a;
+        /* canvas 初始化前会露出来，必须和 theme::tokens::NEAR_BLACK 完全一致，
+           否则首帧会闪一下别的深色。改 tokens 时这里要同步 */
+        background: #090909;
       }
       /* gpui_web 会把 canvas 插到 body，这里让它铺满 */
       canvas {

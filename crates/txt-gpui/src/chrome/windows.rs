@@ -3,9 +3,11 @@
 // 拖动、双击最大化、Win11 贴靠布局都由系统完成，不需要自己模拟。
 
 use gpui::{
-    App, Rgba, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowOptions, div, prelude::*, px, rgb, svg,
+    App, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowOptions, div, prelude::*, px, svg,
 };
+
+use crate::theme::{self, Theme};
 
 use super::{brand, centered_bounds, min_size};
 
@@ -22,13 +24,14 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
             ..Default::default()
         }),
         window_min_size: Some(min_size()),
-        // Mica 只作用于窗口外壳，内容区仍要给实色底
         window_background: WindowBackgroundAppearance::MicaAltBackdrop,
         ..Default::default()
     }
 }
 
 pub fn titlebar(window: &Window) -> impl IntoElement {
+    let theme = theme::shell();
+
     div()
         .id("titlebar")
         .debug_selector(|| "titlebar".into())
@@ -36,10 +39,16 @@ pub fn titlebar(window: &Window) -> impl IntoElement {
         .w_full()
         .flex()
         .items_center()
-        .justify_between()
         .pl(px(16.))
-        .window_control_area(WindowControlArea::Drag)
-        .child(brand())
+        .child(div().flex().flex_none().items_center().child(brand()))
+        .child(
+            div()
+                .id("titlebar-drag")
+                .debug_selector(|| "titlebar-drag".into())
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
         .child(
             div()
                 .flex()
@@ -51,9 +60,8 @@ pub fn titlebar(window: &Window) -> impl IntoElement {
                     "win-min",
                     "icons/minus.svg",
                     WindowControlArea::Min,
-                    rgb(0xa6a6a6),
-                    rgb(0x1f1f1f),
-                    rgb(0x2a2a2a),
+                    false,
+                    theme,
                 ))
                 .child(caption_button(
                     "win-max",
@@ -64,17 +72,15 @@ pub fn titlebar(window: &Window) -> impl IntoElement {
                         "icons/square.svg"
                     },
                     WindowControlArea::Max,
-                    rgb(0xa6a6a6),
-                    rgb(0x1f1f1f),
-                    rgb(0x2a2a2a),
+                    false,
+                    theme,
                 ))
                 .child(caption_button(
                     "win-close",
                     "icons/x.svg",
                     WindowControlArea::Close,
-                    rgb(0xa6a6a6),
-                    rgb(0xe8112a),
-                    rgb(0xc00d22),
+                    true,
+                    theme,
                 )),
         )
 }
@@ -83,10 +89,16 @@ fn caption_button(
     id: &'static str,
     icon: &'static str,
     area: WindowControlArea,
-    normal_fg: Rgba,
-    hover_bg: Rgba,
-    active_bg: Rgba,
+    danger: bool,
+    theme: &Theme,
 ) -> impl IntoElement {
+    let fg = theme.text_muted;
+    let (hover_bg, active_bg, hover_fg) = if danger {
+        (theme.danger, theme.danger_pressed, theme.text_on_accent)
+    } else {
+        (theme.surface, theme.surface_raised, theme.text)
+    };
+
     div()
         .group(id)
         .id(id)
@@ -98,9 +110,9 @@ fn caption_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_color(normal_fg)
-        .hover(move |s| s.bg(hover_bg).text_color(rgb(0xffffff)))
-        .active(move |s| s.bg(active_bg).text_color(rgb(0xffffff)))
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(active_bg).text_color(hover_fg))
         .window_control_area(area)
         // svg 的着色不走样式继承，必须在自己身上给 text_color；
         // hover 变白靠 group_hover 反向监听父级
@@ -108,8 +120,8 @@ fn caption_button(
             svg()
                 .path(icon)
                 .size(px(ICON))
-                .text_color(normal_fg)
-                .group_hover(id, |s| s.text_color(rgb(0xffffff))),
+                .text_color(fg)
+                .group_hover(id, move |s| s.text_color(hover_fg)),
         )
 }
 
@@ -163,5 +175,23 @@ mod tests {
             f32::from(titlebar.origin.x) + W,
         );
         assert!(min.origin.x < max.origin.x && max.origin.x < close.origin.x);
+    }
+
+    // 可拖区必须存在且够宽，否则窗口只能靠系统其他区域拖
+    #[gpui::test]
+    fn drag_area_spans_the_gap_between_brand_and_buttons(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, _cx| TitlebarOnly);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        let drag = cx.debug_bounds("titlebar-drag").expect("drag area missing");
+        let min = cx.debug_bounds("win-min").expect("min button missing");
+
+        assert!(f32::from(drag.size.width) > 1000., "可拖区太窄");
+        assert_close(drag.size.height.into(), TITLEBAR_H);
+        assert_close(
+            (drag.origin.x + drag.size.width).into(),
+            f32::from(min.origin.x),
+        );
     }
 }

@@ -3,9 +3,10 @@
 
 mod assets;
 mod chrome;
+mod theme;
 
 use assets::Assets;
-use gpui::{App, Context, Window, div, prelude::*, rgb};
+use gpui::{App, Context, Window, div, prelude::*};
 use gpui_platform::application;
 
 use assets::FONT_FAMILY;
@@ -14,6 +15,8 @@ struct Root;
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme::shell();
+
         div()
             .size_full()
             .flex()
@@ -28,7 +31,7 @@ impl Render for Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xffffff))
+                    .text_color(theme.text)
                     .text_3xl()
                     .child("正文区"),
             )

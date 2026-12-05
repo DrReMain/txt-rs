@@ -1,3 +1,14 @@
+// 外壳与内容的分工，三端一致，改任何一端都不能破坏它：
+//   外壳（标题栏 / 侧栏 / 设置）  —— 可以透出系统材质，颜色随桌面浮动
+//   内容（书库网格 / 阅读区）    —— 必须铺 theme.bg 实色，否则对比度不可控
+//
+//   端点      外壳材质                          标题栏            拖动方式
+//   Windows   MicaAltBackdrop                  自绘 40px         WindowControlArea::Drag（系统接管）
+//   macOS     Blurred(vibrancy)                自绘 38px         start_window_move()（AppKit）
+//   Web       无（canvas 由页面决定）          0 高度            浏览器负责
+//
+// 颜色一律来自 crate::theme，三端都不写 hex。
+
 use gpui::{App, Bounds, Pixels, Size, div, img, prelude::*, px, size};
 
 #[cfg(target_os = "windows")]
