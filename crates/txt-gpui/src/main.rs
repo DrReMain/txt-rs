@@ -45,26 +45,40 @@ impl Page {
 
 struct Root {
     page: Page,
+    // 每次真正提交一次状态变更就 +1
+    rev: u64,
+    // render 实际消费到的版本号，测试据此判断"这一版有没有被画出来"
+    seen_rev: u64,
 }
 
 impl Root {
     fn new(_cx: &mut Context<Self>) -> Self {
-        Self { page: Page::Shelf }
+        Self {
+            page: Page::Shelf,
+            rev: 0,
+            seen_rev: 0,
+        }
     }
 
-    // 状态改完必须 notify：gpui 不会自己发现字段变了。
-    // 相等就早退，避免无意义重绘。
+    fn mutate(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self)) {
+        f(self);
+        self.rev += 1;
+        cx.notify();
+    }
+
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page == page {
             return;
         }
-        self.page = page;
-        cx.notify();
+        self.mutate(cx, |root| root.page = page);
     }
 }
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 这一帧画的是哪一版。测试比对它和 rev，能发现"改了状态却没走到这里"
+        self.seen_rev = self.rev;
+
         let theme = theme::shell();
         let hover_bg = theme.surface_raised;
         let hover_fg = theme.text;
@@ -166,32 +180,74 @@ pub fn start() {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+    use gpui::{
+        Modifiers, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle, px, size,
+    };
 
     use super::*;
 
-    // 断言"看得见的东西"：每次点击后，当前页面的 selector 必须出现。
-    // 这同时证明了 notify 生效、元素树重建、状态真的换了。
+    // 取某个 selector 的中心点，没画出来就 panic 并报出是谁
+    fn center_of(cx: &mut VisualTestContext, id: &'static str) -> Point<Pixels> {
+        cx.debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} was not drawn"))
+            .center()
+    }
+
+    // (提交的版本, 画出来的版本)。两者相等才说明"改的东西真的上屏了"
+    fn revisions(cx: &VisualTestContext, handle: WindowHandle<Root>) -> (u64, u64) {
+        cx.read(|app| {
+            let root = handle.read(app).expect("root view is gone");
+            (root.rev, root.seen_rev)
+        })
+    }
+
+    // 断言"看得见的东西"：每次点击后，当前页面的 selector 必须出现；
+    // 同时版本号必须被 render 消费，否则就是改了状态没上屏。
     #[gpui::test]
     fn clicking_the_switch_moves_between_pages(cx: &mut TestAppContext) {
         let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let any = handle.into();
-        let mut cx = VisualTestContext::from_window(any, cx);
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("page-shelf").is_some(), "初始应停在书库");
+        assert_eq!(revisions(&cx, handle), (0, 0));
 
-        let switch = cx.debug_bounds("page-switch").expect("switch not drawn");
-        cx.simulate_click(switch.center(), Modifiers::none());
+        let switch = center_of(&mut cx, "page-switch");
+        cx.simulate_click(switch, Modifiers::none());
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("page-reading").is_some(),
             "点击后没切到阅读页"
         );
+        assert_eq!(
+            revisions(&cx, handle),
+            (1, 1),
+            "状态变了，但这一版没被画出来"
+        );
 
-        let switch = cx.debug_bounds("page-switch").expect("switch disappeared");
-        cx.simulate_click(switch.center(), Modifiers::none());
+        let switch = center_of(&mut cx, "page-switch");
+        cx.simulate_click(switch, Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("page-shelf").is_some(), "没有切回书库");
+        assert_eq!(revisions(&cx, handle), (2, 2));
+    }
+
+    // 去往当前所在的页面不该产生新版本：早退必须挡在 mutate 之前，
+    // 否则 mutate 会照常 +1 并通知，界面白重绘一次。
+    // 这条只关心提交语义，不需要窗口，所以直接建 entity 更干净
+    #[gpui::test]
+    fn going_to_the_current_page_does_not_commit(cx: &mut TestAppContext) {
+        let root = cx.new(Root::new);
+
+        cx.update(|app| {
+            root.update(app, |root, cx| {
+                let current = root.page;
+                root.go(current, cx);
+            });
+        });
+        assert_eq!(cx.update(|app| root.read(app).rev), 0, "同页不该提交新版本");
+
+        cx.update(|app| root.update(app, |root, cx| root.go(Page::Reading, cx)));
+        assert_eq!(cx.update(|app| root.read(app).rev), 1, "换页应当提交一版");
     }
 }
