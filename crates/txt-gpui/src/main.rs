@@ -44,7 +44,8 @@ impl Page {
 }
 
 struct Root {
-    page: Page,
+    // 导航栈：栈顶是当前页，永远非空
+    history: Vec<Page>,
     // 每次真正提交一次状态变更就 +1
     rev: u64,
     // render 实际消费到的版本号，测试据此判断"这一版有没有被画出来"
@@ -54,10 +55,18 @@ struct Root {
 impl Root {
     fn new(_cx: &mut Context<Self>) -> Self {
         Self {
-            page: Page::Shelf,
+            history: vec![Page::Shelf],
             rev: 0,
             seen_rev: 0,
         }
+    }
+
+    fn current(&self) -> Page {
+        *self.history.last().expect("history never empties")
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history.len() > 1
     }
 
     fn mutate(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self)) {
@@ -67,10 +76,19 @@ impl Root {
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self.page == page {
+        if self.current() == page {
             return;
         }
-        self.mutate(cx, |root| root.page = page);
+        self.mutate(cx, |root| root.history.push(page));
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_go_back() {
+            return;
+        }
+        self.mutate(cx, |root| {
+            root.history.pop();
+        });
     }
 }
 
@@ -82,7 +100,26 @@ impl Render for Root {
         let theme = theme::shell();
         let hover_bg = theme.surface_raised;
         let hover_fg = theme.text;
-        let page = self.page;
+        let page = self.current();
+        let can_back = self.can_go_back();
+
+        // 栈底时按钮仍占位（布局不跳），但置灰且不挂事件
+        let back = div()
+            .id("page-back")
+            .debug_selector(|| "page-back".into())
+            .px(px(tokens::S6))
+            .py(px(tokens::S3))
+            .rounded(px(tokens::R_PILL))
+            .text_sm()
+            .text_color(theme.text_muted);
+        let back = if can_back {
+            back.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .on_click(cx.listener(|this, _ev, _window, cx| this.back(cx)))
+                .child("返回")
+        } else {
+            back.opacity(0.35).child("返回")
+        };
 
         div()
             .size_full()
@@ -117,38 +154,41 @@ impl Render for Root {
                     )
                     .child(
                         div()
-                            .id("page-switch")
-                            .debug_selector(|| "page-switch".into())
-                            .cursor_pointer()
-                            .px(px(tokens::S7))
-                            .py(px(tokens::S3))
-                            .rounded(px(tokens::R_PILL))
-                            .bg(theme.surface)
-                            .text_sm()
-                            .text_color(theme.text_muted)
-                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                            // on_click 只给 &mut App，拿不到 Root；
-                            // cx.listener 把 WeakEntity 装进闭包，回调时再 update
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                let next = this.page.other();
-                                this.go(next, cx);
-                            }))
-                            .child(page.action()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::S4))
+                            .child(back)
+                            .child(
+                                div()
+                                    .id("page-switch")
+                                    .debug_selector(|| "page-switch".into())
+                                    .cursor_pointer()
+                                    .px(px(tokens::S7))
+                                    .py(px(tokens::S3))
+                                    .rounded(px(tokens::R_PILL))
+                                    .bg(theme.surface)
+                                    .text_sm()
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                                    // on_click 只给 &mut App，拿不到 Root；
+                                    // cx.listener 把 WeakEntity 装进闭包，回调时再 update
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        let next = this.current().other();
+                                        this.go(next, cx);
+                                    }))
+                                    .child(page.action()),
+                            ),
                     ),
             )
     }
 }
 
-fn load_bundled_fonts(cx: &mut App) {
+fn open_root(cx: &mut App) {
     cx.text_system()
         .add_fonts(assets::fonts())
         .expect("failed to load bundled fonts");
-}
 
-fn open_root(cx: &mut App) {
-    load_bundled_fonts(cx);
-    // macOS 要在这里注册应用菜单，否则左上角没有应用名、Cmd+Q 无效；
-    // 其他平台是空实现
     chrome::install_app_menu(cx);
 
     let options = chrome::window_options(cx);
@@ -204,13 +244,20 @@ mod tests {
     // 断言"看得见的东西"：每次点击后，当前页面的 selector 必须出现；
     // 同时版本号必须被 render 消费，否则就是改了状态没上屏。
     #[gpui::test]
-    fn clicking_the_switch_moves_between_pages(cx: &mut TestAppContext) {
+    fn navigation_moves_between_pages_and_back(cx: &mut TestAppContext) {
         let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("page-shelf").is_some(), "初始应停在书库");
         assert_eq!(revisions(&cx, handle), (0, 0));
+
+        // 栈底：返回按钮占位但不响应
+        let back = center_of(&mut cx, "page-back");
+        cx.simulate_click(back, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("page-shelf").is_some(), "栈底不该能返回");
+        assert_eq!(revisions(&cx, handle), (0, 0), "无效返回不该提交新版本");
 
         let switch = center_of(&mut cx, "page-switch");
         cx.simulate_click(switch, Modifiers::none());
@@ -225,29 +272,52 @@ mod tests {
             "状态变了，但这一版没被画出来"
         );
 
-        let switch = center_of(&mut cx, "page-switch");
-        cx.simulate_click(switch, Modifiers::none());
+        let back = center_of(&mut cx, "page-back");
+        cx.simulate_click(back, Modifiers::none());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("page-shelf").is_some(), "没有切回书库");
+        assert!(cx.debug_bounds("page-shelf").is_some(), "返回没回到书库");
         assert_eq!(revisions(&cx, handle), (2, 2));
+
+        // 再返回一次：栈里只剩书库，仍应停在书库且不产生新版本
+        let back = center_of(&mut cx, "page-back");
+        cx.simulate_click(back, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("page-shelf").is_some(), "栈被弹空了");
+        assert_eq!(revisions(&cx, handle), (2, 2), "空栈返回不该提交新版本");
     }
 
-    // 去往当前所在的页面不该产生新版本：早退必须挡在 mutate 之前，
-    // 否则 mutate 会照常 +1 并通知，界面白重绘一次。
-    // 这条只关心提交语义，不需要窗口，所以直接建 entity 更干净
+    // 提交语义不需要窗口：直接建 entity 更干净
     #[gpui::test]
-    fn going_to_the_current_page_does_not_commit(cx: &mut TestAppContext) {
+    fn no_op_navigation_does_not_commit(cx: &mut TestAppContext) {
         let root = cx.new(Root::new);
 
+        // 去往当前页
         cx.update(|app| {
             root.update(app, |root, cx| {
-                let current = root.page;
+                let current = root.current();
                 root.go(current, cx);
             });
         });
         assert_eq!(cx.update(|app| root.read(app).rev), 0, "同页不该提交新版本");
 
+        // 栈底返回
+        cx.update(|app| root.update(app, |root, cx| root.back(cx)));
+        assert_eq!(cx.update(|app| root.read(app).rev), 0, "栈底返回不该提交");
+        assert_eq!(
+            cx.update(|app| root.read(app).history.len()),
+            1,
+            "历史栈不能为空"
+        );
+
+        // 换页、再返回：各提交一版
         cx.update(|app| root.update(app, |root, cx| root.go(Page::Reading, cx)));
         assert_eq!(cx.update(|app| root.read(app).rev), 1, "换页应当提交一版");
+        cx.update(|app| root.update(app, |root, cx| root.back(cx)));
+        assert_eq!(cx.update(|app| root.read(app).rev), 2, "返回应当提交一版");
+        assert_eq!(
+            cx.update(|app| root.read(app).current()),
+            Page::Shelf,
+            "返回后应回到书库"
+        );
     }
 }

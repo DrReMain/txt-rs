@@ -28,6 +28,8 @@ pub use web::{titlebar, window_options};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn install_app_menu(cx: &mut App) {
+    // macOS 要在这里注册应用菜单，否则左上角没有应用名、Cmd+Q 无效；
+    // 其他平台是空实现
     macos::install_app_menu(cx);
 }
 #[cfg(not(target_os = "macos"))]
