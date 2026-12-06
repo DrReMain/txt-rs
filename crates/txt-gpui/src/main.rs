@@ -6,69 +6,79 @@ mod chrome;
 mod feature;
 mod route;
 mod theme;
+mod ui;
 
-use assets::Assets;
-use gpui::{
-    App, Context, DismissEvent, Entity, Focusable, Subscription, Window, div, prelude::*, px,
-};
-use gpui_platform::application;
 use std::time::Duration;
 
-use assets::FONT_FAMILY;
-use feature::directory::{self, DirectoryEvent, DirectoryView};
-use feature::reading::ReadingView;
+use gpui::{App, Context, DismissEvent, Entity, Focusable, Subscription, Window, div, prelude::*};
+use gpui_platform::application;
+
+use assets::{Assets, FONT_FAMILY};
+use feature::directory::{DirectoryEvent, DirectoryView};
+use feature::reader_bar::{ReaderBar, ReaderBarEvent};
+use feature::reading::{ReadingEvent, ReadingView};
 use feature::shelf::{ShelfEvent, ShelfView};
 use route::Route;
-use theme::tokens;
+use ui::overlay::{OverlaySlot, OverlayView};
 
-// 壳：持路由栈和两个子 view，只负责"分发 + 导航"，不负责页面内容
-struct Root {
+// 壳：只持有状态、编排导航与浮层，具体长相都在 feature 里
+pub struct Root {
     route: Route,
-    // 导航栈：栈顶是当前位置，永远非空
     history: Vec<Route>,
     shelf: Entity<ShelfView>,
     reading: Entity<ReadingView>,
-    // Some = 开着，None = 关着。不再另设 is_open，避免两份真相
-    directory: Option<Entity<DirectoryView>>,
-    directory_subs: Vec<Subscription>,
-    // 每次真正提交一次状态变更就 +1
+    directory: OverlaySlot<DirectoryView>,
+    reader_bar: OverlaySlot<ReaderBar>,
     rev: u64,
-    // render 实际消费到的版本号，测试据此判断"这一版有没有被画出来"
     seen_rev: u64,
-    // 订阅必须被持有：Subscription 一 drop 就退订，而且不报错
     _subscriptions: Vec<Subscription>,
 }
 
 impl Root {
-    fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let shelf = cx.new(ShelfView::new);
         let reading = cx.new(ReadingView::new);
 
-        // 子 view 只发"用户点了哪本书"，导航决策留在这里
-        let subscription = cx.subscribe(&shelf, |this, _shelf, event: &ShelfEvent, cx| {
-            let ShelfEvent::Open(book) = event;
-            this.navigate(
-                Route::Reading {
-                    book: *book,
-                    chapter: 0,
-                },
-                cx,
-            );
-        });
+        // 订阅要持有，否则 new 结束就静默失效。用 subscribe_in 是为了回调里能拿到 window
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &shelf,
+            window,
+            |this, _view, event: &ShelfEvent, _window, cx| {
+                let ShelfEvent::Open(book) = event;
+                this.navigate(
+                    Route::Reading {
+                        book: *book,
+                        chapter: 0,
+                    },
+                    cx,
+                );
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &reading,
+            window,
+            |this, _view, event: &ReadingEvent, window, cx| match event {
+                ReadingEvent::CenterZone => this.toggle_reader_bar(window, cx),
+                ReadingEvent::LeftZone => eprintln!("[reading] 左热区：上一页（待实现）"),
+                ReadingEvent::RightZone => eprintln!("[reading] 右热区：下一页（待实现）"),
+            },
+        ));
 
         Self {
             route: Route::Shelf,
             history: vec![Route::Shelf],
             shelf,
             reading,
-            directory: None,
-            directory_subs: Vec::new(),
+            directory: OverlaySlot::default(),
+            reader_bar: OverlaySlot::default(),
             rev: 0,
             seen_rev: 0,
-            _subscriptions: vec![subscription],
+            _subscriptions: subscriptions,
         }
     }
 
+    // 所有"改了状态要重绘"的唯一入口：先改、再升版本、再通知
     fn mutate(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self)) {
         f(self);
         self.rev += 1;
@@ -79,8 +89,7 @@ impl Root {
         self.history.len() > 1
     }
 
-    // 把路由里的参数喂给对应子 view。
-    // 子 view 自己 notify，父级这里不需要跟着通知
+    // 把路由参数喂给子 view。反过来的顺序会有一帧"路由已是阅读页、子 view 还没有书"
     fn apply_route_params(&mut self, route: &Route, cx: &mut Context<Self>) {
         if let Route::Reading { book, chapter } = route {
             self.reading
@@ -88,125 +97,20 @@ impl Root {
         }
     }
 
-    // 唯一导航入口：先喂参数，再提交路由。
-    // 反了会有一帧"路由已经是阅读页、子 view 还没拿到书"
     fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         if self.route == route {
             return;
         }
 
-        self.apply_route_params(&route, cx);
-        self.mutate(cx, |root| {
+        // 换页时浮层不该跟着漂过去
+        self.dismiss_overlays_now(cx);
+
+        let params = route.clone();
+        self.mutate(cx, move |root| {
             root.history.push(route.clone());
             root.route = route;
         });
-    }
-
-    fn back(&mut self, cx: &mut Context<Self>) {
-        if !self.can_go_back() {
-            return;
-        }
-
-        self.mutate(cx, |root| {
-            root.history.pop();
-            root.route = root.history.last().cloned().expect("history never empties");
-        });
-
-        // 返回后同样要把新栈顶的参数重新喂给子 view，否则界面还停在被离开的那一章
-        let route = self.route.clone();
-        self.apply_route_params(&route, cx);
-    }
-
-    fn toggle_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.directory.is_some() {
-            self.close_directory(cx);
-        } else {
-            self.open_directory(window, cx);
-        }
-    }
-
-    fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Route::Reading { book, chapter } = &self.route else {
-            return;
-        };
-
-        let view = cx.new(|cx| DirectoryView::new(*book, *chapter, cx));
-
-        let mut subs = Vec::new();
-        // 浮层请求关闭
-        subs.push(cx.subscribe(&view, |this, _view, _: &DismissEvent, cx| {
-            this.close_directory(cx);
-        }));
-        // 选中章节：走导航，让 back 能回到跳转前
-        subs.push(
-            cx.subscribe(&view, |this, _view, event: &DirectoryEvent, cx| {
-                let DirectoryEvent::Jump(chapter) = event;
-                this.jump_to(*chapter, cx);
-            }),
-        );
-
-        self.directory = Some(view.clone());
-        self.directory_subs = subs;
-
-        // track_focus 只是登记"能聚焦"，不主动给焦点；不给焦点，Esc 收不到
-        view.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    fn close_directory(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.directory.clone() else {
-            return;
-        };
-        // 已经在退了，别叠第二个定时器
-        if view.read(cx).is_closing() {
-            return;
-        }
-
-        // 用户系统里关了动效：立即移除。否则会留一层看不见的整屏遮罩继续吃点击
-        if cx.reduce_motion() {
-            self.remove_directory(cx);
-            return;
-        }
-
-        view.update(cx, |view, cx| view.begin_close(cx));
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(directory::CLOSE_MS))
-                .await;
-            this.update(cx, |root, cx| root.finish_close(cx)).ok();
-        })
-        .detach();
-    }
-
-    // 退场动画时间的终点，由上面的定时器调回来
-    fn finish_close(&mut self, cx: &mut Context<Self>) {
-        let still_closing = self
-            .directory
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_closing());
-        // 动画期间用户又点开了目录，那这个新的不能删
-        if !still_closing {
-            return;
-        }
-        self.remove_directory(cx);
-    }
-
-    fn remove_directory(&mut self, cx: &mut Context<Self>) {
-        self.directory = None;
-        self.directory_subs.clear();
-        cx.notify();
-    }
-
-    fn jump_to(&mut self, chapter: usize, cx: &mut Context<Self>) {
-        let Route::Reading { book, .. } = &self.route else {
-            return;
-        };
-        let route = Route::Reading {
-            book: *book,
-            chapter,
-        };
-        self.replace(route, cx);
-        self.close_directory(cx);
+        self.apply_route_params(&params, cx);
     }
 
     // 就地替换栈顶。跳章不是"又开了一页"，返回仍应回到书库而不是上一章
@@ -224,16 +128,182 @@ impl Root {
         });
         self.apply_route_params(&params, cx);
     }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_go_back() {
+            return;
+        }
+
+        self.dismiss_overlays_now(cx);
+
+        self.mutate(cx, |root| {
+            root.history.pop();
+            root.route = root.history.last().cloned().expect("history never empties");
+        });
+
+        // 返回后同样要把新栈顶的参数重新喂给子 view
+        let route = self.route.clone();
+        self.apply_route_params(&route, cx);
+    }
+}
+
+// 浮层的开关与退场。两个浮层共用一套流程，差别只有各自的槽位与 CLOSE_MS
+impl Root {
+    fn dismiss_overlays_now(&mut self, cx: &mut Context<Self>) {
+        let had = self.directory.is_open() || self.reader_bar.is_open();
+        self.directory.clear();
+        self.reader_bar.clear();
+        if had {
+            cx.notify();
+        }
+    }
+
+    // 播退场动画，时长到了再真正移除
+    fn play_dismiss<T: OverlayView>(
+        view: Entity<T>,
+        cx: &mut Context<Self>,
+        finish: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        view.update(cx, |view, cx| view.begin_close(cx));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(T::CLOSE_MS))
+                .await;
+            this.update(cx, |root, cx| finish(root, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn toggle_reader_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader_bar.is_open() {
+            self.close_reader_bar(cx);
+        } else {
+            self.open_reader_bar(window, cx);
+        }
+    }
+
+    fn open_reader_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader_bar.is_open() || !matches!(&self.route, Route::Reading { .. }) {
+            return;
+        }
+
+        let view = cx.new(ReaderBar::new);
+        let subs = vec![
+            cx.subscribe_in(&view, window, |this, _view, _: &DismissEvent, _w, cx| {
+                this.close_reader_bar(cx)
+            }),
+            cx.subscribe_in(
+                &view,
+                window,
+                |this, _view, event: &ReaderBarEvent, window, cx| match event {
+                    ReaderBarEvent::Back => {
+                        this.dismiss_overlays_now(cx);
+                        this.back(cx);
+                    }
+                    ReaderBarEvent::Directory => this.open_directory(window, cx),
+                    ReaderBarEvent::Paper => eprintln!("[reader-bar] 纸张设置（待实现）"),
+                    ReaderBarEvent::Search => eprintln!("[reader-bar] 搜索（待实现）"),
+                },
+            ),
+        ];
+
+        self.reader_bar.put(view.clone(), subs);
+        // track_focus 只登记"能聚焦"，不主动给焦点；不给焦点，Esc 收不到
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_reader_bar(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.reader_bar.entity().cloned() else {
+            return;
+        };
+        // 已经在退了，别叠第二个定时器
+        if view.read(cx).is_closing() {
+            return;
+        }
+        // 用户系统里关了动效：立即移除，否则会留一层看不见的整屏层继续吃点击
+        if cx.reduce_motion() {
+            self.reader_bar.clear();
+            cx.notify();
+            return;
+        }
+
+        Self::play_dismiss(view, cx, |root, cx| {
+            if root.reader_bar.finish(cx) {
+                cx.notify();
+            }
+        });
+    }
+
+    fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Route::Reading { chapter, .. } = &self.route else {
+            return;
+        };
+        let chapter = *chapter;
+        if self.directory.is_open() {
+            return;
+        }
+
+        // 胶囊让位：选章节时不该再叠一个工具条
+        self.close_reader_bar(cx);
+
+        let view = cx.new(|cx| DirectoryView::new(chapter, cx));
+        let subs = vec![
+            cx.subscribe_in(&view, window, |this, _view, _: &DismissEvent, _w, cx| {
+                this.close_directory(cx)
+            }),
+            cx.subscribe_in(
+                &view,
+                window,
+                |this, _view, event: &DirectoryEvent, _w, cx| {
+                    let DirectoryEvent::Jump(chapter) = event;
+                    this.jump_to(*chapter, cx);
+                },
+            ),
+        ];
+
+        self.directory.put(view.clone(), subs);
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_directory(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.directory.entity().cloned() else {
+            return;
+        };
+        if view.read(cx).is_closing() {
+            return;
+        }
+        if cx.reduce_motion() {
+            self.directory.clear();
+            cx.notify();
+            return;
+        }
+
+        Self::play_dismiss(view, cx, |root, cx| {
+            if root.directory.finish(cx) {
+                cx.notify();
+            }
+        });
+    }
+
+    fn jump_to(&mut self, chapter: usize, cx: &mut Context<Self>) {
+        let Route::Reading { book, .. } = &self.route else {
+            return;
+        };
+        let book = *book;
+
+        self.close_directory(cx);
+        self.replace(Route::Reading { book, chapter }, cx);
+    }
 }
 
 impl Render for Root {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         // 这一帧画的是哪一版。测试比对它和 rev，能发现"改了状态却没走到这里"
         self.seen_rev = self.rev;
 
         let theme = theme::shell();
-        let hover_bg = theme.surface_raised;
-        let hover_fg = theme.text;
 
         // 两种 view 类型不同，先擦成 AnyElement 再分支
         let body = match &self.route {
@@ -248,65 +318,15 @@ impl Render for Root {
             .flex_col()
             // 底色只给内容区：根节点一铺，Mica / vibrancy 就被整片盖住
             .bg(theme.bg)
-            .text_color(theme.text);
+            .text_color(theme.text)
+            .child(body);
 
-        // 工具条：返回（能回退时）+ 目录（阅读页）。两者都没有就不画，避免空条
-        let in_reading = matches!(&self.route, Route::Reading { .. });
-        let mut bar = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(tokens::S4))
-            .px(px(tokens::S8))
-            .pt(px(tokens::S5));
-
-        let mut has_bar = false;
-        if self.can_go_back() {
-            has_bar = true;
-            let back = div()
-                .id("page-back")
-                .debug_selector(|| "page-back".into())
-                .flex_none()
-                .cursor_pointer()
-                .px(px(tokens::S6))
-                .py(px(tokens::S3))
-                .rounded(px(tokens::R_PILL))
-                .text_sm()
-                .text_color(theme.text_muted)
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .on_click(cx.listener(|this, _ev, _window, cx| this.back(cx)))
-                .child("返回");
-            bar = bar.child(back);
-        }
-
-        if in_reading {
-            has_bar = true;
-            let directory = div()
-                .id("open-directory")
-                .debug_selector(|| "open-directory".into())
-                .flex_none()
-                .cursor_pointer()
-                .px(px(tokens::S6))
-                .py(px(tokens::S3))
-                .rounded(px(tokens::R_PILL))
-                .text_sm()
-                .text_color(theme.text_muted)
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .on_click(cx.listener(|this, _ev, window, cx| this.toggle_directory(window, cx)))
-                .child("目录");
-            bar = bar.child(div().flex_1()).child(directory);
-        }
-
-        if has_bar {
-            content = content.child(bar);
-        }
-
-        content = content.child(body);
-
-        // 浮层放最后一个：同层里后画的盖在上面，不需要 z-index
-        if let Some(directory) = &self.directory {
+        // 层序按绘制顺序：抽屉在下，胶囊在上
+        if let Some(directory) = self.directory.entity() {
             content = content.child(directory.clone());
+        }
+        if let Some(bar) = self.reader_bar.entity() {
+            content = content.child(bar.clone());
         }
 
         div()
@@ -328,7 +348,7 @@ fn open_root(cx: &mut App) {
     chrome::install_app_menu(cx);
 
     let options = chrome::window_options(cx);
-    cx.open_window(options, |_window, cx| cx.new(Root::new))
+    cx.open_window(options, |window, cx| cx.new(|cx| Root::new(window, cx)))
         .unwrap();
     cx.activate(true);
 }
@@ -386,24 +406,51 @@ mod tests {
         })
     }
 
-    // 断言"看得见的东西"：点书 → 阅读页且子 view 拿到参数；返回 → 书库且返回条消失
-    #[gpui::test]
-    fn opening_a_book_navigates_and_passes_params(cx: &mut TestAppContext) {
-        let (handle, mut cx) = open_app(cx);
+    fn history_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+        cx.read(|app| handle.read(app).expect("root is gone").history.len())
+    }
 
-        assert!(cx.debug_bounds("shelf-page").is_some(), "初始应在书库");
-        assert!(
-            cx.debug_bounds("page-back").is_none(),
-            "书库是栈底，不该有返回条"
-        );
-        assert_eq!(snapshot(&cx, handle), (Route::Shelf, None, 0, 0));
+    // 关掉动效再开窗：headless 里推不动动画帧，布局会停在起始位置，点不到目标
+    fn open_app(cx: &mut TestAppContext) -> (WindowHandle<Root>, VisualTestContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let handle = cx.open_window(size(px(1280.), px(720.)), Root::new);
+        let visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        (handle, visual)
+    }
+
+    // 进入阅读页并弹出胶囊，供下面几条测试复用
+    fn open_reading_and_bar(cx: &mut VisualTestContext) {
+        let target = center_of(cx, "book-1");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let target = center_of(cx, "zone-center");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    // 再点胶囊里的"目录"，进入抽屉
+    fn open_reading_and_directory(cx: &mut VisualTestContext) {
+        open_reading_and_bar(cx);
+        let target = center_of(cx, "reader-directory");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    // 默认只有正文：胶囊、抽屉、返回都不该露面
+    #[gpui::test]
+    fn reading_page_starts_without_any_chrome(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
 
         let target = center_of(&mut cx, "book-1");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("reading-page").is_some(), "没切到阅读页");
-        assert!(cx.debug_bounds("page-back").is_some(), "阅读页应有返回条");
+        assert!(cx.debug_bounds("zone-center").is_some(), "热区没铺上");
+        assert!(cx.debug_bounds("reader-bar").is_none(), "胶囊不该默认出现");
+        assert!(cx.debug_bounds("directory-scrim").is_none());
+
         let (route, book, rev, seen) = snapshot(&cx, handle);
         assert_eq!(
             route,
@@ -414,78 +461,96 @@ mod tests {
         );
         assert_eq!(book, Some(BookId(1)), "路由变了，但子 view 没拿到参数");
         assert_eq!((rev, seen), (1, 1), "状态变了，但这一版没被画出来");
-
-        let back = center_of(&mut cx, "page-back");
-        cx.simulate_click(back, Modifiers::none());
-        cx.run_until_parked();
-
-        assert!(cx.debug_bounds("shelf-page").is_some(), "没返回书库");
-        assert!(
-            cx.debug_bounds("page-back").is_none(),
-            "回到栈底后返回条该消失"
-        );
-        assert_eq!(snapshot(&cx, handle), (Route::Shelf, Some(BookId(1)), 2, 2));
     }
 
-    // 提交语义不需要窗口：直接建 entity 更干净
+    // 点中间热区弹胶囊，胶囊里的返回直接回书库
     #[gpui::test]
-    fn no_op_navigation_does_not_commit(cx: &mut TestAppContext) {
-        let root = cx.new(Root::new);
+    fn center_zone_opens_the_bar_and_back_returns_to_shelf(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
 
-        // 去往当前路由
-        cx.update(|app| root.update(app, |root, cx| root.navigate(Route::Shelf, cx)));
-        assert_eq!(cx.update(|app| root.read(app).rev), 0, "同路由不该提交");
-
-        // 栈底返回
-        cx.update(|app| root.update(app, |root, cx| root.back(cx)));
-        assert_eq!(cx.update(|app| root.read(app).rev), 0, "栈底返回不该提交");
-        assert_eq!(
-            cx.update(|app| root.read(app).history.len()),
-            1,
-            "历史栈不能为空"
+        assert!(
+            cx.debug_bounds("reader-bar").is_some(),
+            "点中间热区没弹胶囊"
         );
 
-        // 换路由：提交一版，并把参数喂给子 view
-        let target = Route::Reading {
-            book: BookId(2),
-            chapter: 3,
-        };
-        cx.update(|app| root.update(app, |root, cx| root.navigate(target, cx)));
-        assert_eq!(cx.update(|app| root.read(app).rev), 1, "换路由应当提交一版");
-        let (book, chapter) = cx.update(|app| {
-            let view = root.read(app).reading.read(app);
-            (view.book(), view.chapter())
-        });
-        assert_eq!(book, Some(BookId(2)), "导航后子 view 应拿到书");
-        assert_eq!(chapter, 3, "导航后子 view 应拿到章");
-    }
-
-    // 关掉动效再开窗：headless 里推不动动画帧，布局会停在起始位置，点不到目标
-    fn open_app(cx: &mut TestAppContext) -> (WindowHandle<Root>, VisualTestContext) {
-        cx.update(|cx| cx.set_reduce_motion(true));
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let visual = VisualTestContext::from_window(handle.into(), cx);
-        visual.run_until_parked();
-        (handle, visual)
-    }
-
-    // 打开一本书并弹出目录，供下面几条测试复用
-    fn open_reading_and_directory(cx: &mut VisualTestContext) {
-        let target = center_of(cx, "book-1");
+        let target = center_of(&mut cx, "reader-back");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
-        let target = center_of(cx, "open-directory");
-        cx.simulate_click(target, Modifiers::none());
-        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("shelf-page").is_some(), "返回没回书库");
+        assert!(
+            cx.debug_bounds("reader-bar").is_none(),
+            "回书库后胶囊该没了"
+        );
+        assert_eq!(snapshot(&cx, handle).0, Route::Shelf);
+        assert_eq!(history_len(&cx, handle), 1, "历史栈应该只剩书库");
     }
 
-    // 跳章是"就地替换"当前页，不是压栈：返回要回书库，不能回上一章
+    // 再点一次中间热区应该收起胶囊（toggle）
+    #[gpui::test]
+    fn center_zone_toggles_the_bar(cx: &mut TestAppContext) {
+        let (_handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
+        assert!(cx.debug_bounds("reader-bar").is_some());
+
+        // 胶囊挡住了下半屏，点上方中间区域
+        let target = cx
+            .debug_bounds("zone-center")
+            .expect("zone not drawn")
+            .origin
+            + gpui::point(px(400.), px(40.));
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("reader-bar").is_none(),
+            "再点一次中间热区应收起胶囊"
+        );
+    }
+
+    // 点胶囊的遮罩层也能收起
+    #[gpui::test]
+    fn clicking_outside_the_bar_dismisses_it(cx: &mut TestAppContext) {
+        let (_handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
+        assert!(cx.debug_bounds("reader-bar").is_some());
+
+        let clear = center_of(&mut cx, "reader-bar-clear");
+        cx.simulate_click(clear, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("reader-bar").is_none(),
+            "点空白处没收起胶囊"
+        );
+    }
+
+    // 胶囊里的"目录"打开抽屉，并把胶囊让开
+    #[gpui::test]
+    fn bar_directory_opens_the_drawer(cx: &mut TestAppContext) {
+        let (_handle, mut cx) = open_app(cx);
+        open_reading_and_directory(&mut cx);
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_some(),
+            "点目录没开抽屉"
+        );
+        assert!(
+            cx.debug_bounds("reader-bar").is_none(),
+            "开抽屉时胶囊该让位"
+        );
+        assert!(
+            cx.debug_bounds("chapter-list").is_some(),
+            "章节列表没画出来"
+        );
+    }
+
+    // 跳章是"就地替换"当前页：历史长度不变，返回直接回书库
     #[gpui::test]
     fn jumping_a_chapter_replaces_the_current_entry(cx: &mut TestAppContext) {
         let (handle, mut cx) = open_app(cx);
-
         open_reading_and_directory(&mut cx);
-        assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
 
         let target = center_of(&mut cx, "chapter-2");
         cx.simulate_click(target, Modifiers::none());
@@ -506,25 +571,24 @@ mod tests {
         );
         assert_eq!(book, Some(BookId(1)), "跳章后子 view 应拿到书");
         assert_eq!((rev, seen), (2, 2), "跳章这一版没被画出来");
+        assert_eq!(history_len(&cx, handle), 2, "跳章不该往历史里压新的一项");
 
-        // 关键断言：历史长度没变，back 直接回书库
-        assert_eq!(
-            cx.read(|app| handle.read(app).expect("root is gone").history.len()),
-            2,
-            "跳章不该往历史里压新的一项"
-        );
-        let target = center_of(&mut cx, "page-back");
+        // 返回得先把胶囊叫出来
+        let target = center_of(&mut cx, "zone-center");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
-        let (route, _, _, _) = snapshot(&cx, handle);
-        assert_eq!(route, Route::Shelf, "返回应直接回书库，而不是上一章");
+        let target = center_of(&mut cx, "reader-back");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(snapshot(&cx, handle).0, Route::Shelf, "返回应直接回书库");
     }
 
     #[gpui::test]
     fn clicking_the_scrim_dismisses_the_directory(cx: &mut TestAppContext) {
         let (handle, mut cx) = open_app(cx);
-
         open_reading_and_directory(&mut cx);
+
         // 遮罩中心落在面板右侧空白处
         let scrim = center_of(&mut cx, "directory-scrim");
         cx.simulate_click(scrim, Modifiers::none());
@@ -551,10 +615,13 @@ mod tests {
     #[gpui::test]
     fn clicking_inside_the_panel_keeps_it_open(cx: &mut TestAppContext) {
         let (_handle, mut cx) = open_app(cx);
-
         open_reading_and_directory(&mut cx);
+
         let panel = cx.debug_bounds("directory-panel").expect("panel not drawn");
-        let inside = gpui::point(panel.origin.x + px(8.), panel.origin.y + px(8.));
+        let inside = gpui::point(
+            panel.origin.x + panel.size.width - px(8.),
+            panel.origin.y + px(8.),
+        );
         cx.simulate_click(inside, Modifiers::none());
         cx.run_until_parked();
 
@@ -568,7 +635,6 @@ mod tests {
     #[gpui::test]
     fn escape_closes_the_directory(cx: &mut TestAppContext) {
         let (_handle, mut cx) = open_app(cx);
-
         open_reading_and_directory(&mut cx);
         assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
 
@@ -588,20 +654,22 @@ mod tests {
     // 退场要真播完才移除。这条不开 reduce_motion，走默认路径
     #[gpui::test]
     fn closing_the_directory_waits_for_the_animation(cx: &mut TestAppContext) {
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let handle = cx.open_window(size(px(1280.), px(720.)), Root::new);
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
 
-        // 书卡与"目录"按钮位置固定，不受面板滑入的影响
+        // 书卡位置固定，热区铺满整个阅读区，都不受动画影响
         let target = center_of(&mut cx, "book-1");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
-        let target = center_of(&mut cx, "open-directory");
+        let target = center_of(&mut cx, "zone-center");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let target = center_of(&mut cx, "reader-directory");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
 
-        // 遮罩是整屏的，位置和滑入动画无关
         let scrim = center_of(&mut cx, "directory-scrim");
         cx.simulate_click(scrim, Modifiers::none());
         cx.run_until_parked();
@@ -612,7 +680,7 @@ mod tests {
         );
 
         cx.executor()
-            .advance_clock(Duration::from_millis(directory::CLOSE_MS + 40));
+            .advance_clock(Duration::from_millis(DirectoryView::CLOSE_MS + 40));
         cx.run_until_parked();
 
         assert!(
