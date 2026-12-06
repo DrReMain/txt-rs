@@ -12,9 +12,10 @@ use gpui::{
     App, Context, DismissEvent, Entity, Focusable, Subscription, Window, div, prelude::*, px,
 };
 use gpui_platform::application;
+use std::time::Duration;
 
 use assets::FONT_FAMILY;
-use feature::directory::{DirectoryEvent, DirectoryView};
+use feature::directory::{self, DirectoryEvent, DirectoryView};
 use feature::reading::ReadingView;
 use feature::shelf::{ShelfEvent, ShelfView};
 use route::Route;
@@ -153,20 +154,75 @@ impl Root {
     }
 
     fn close_directory(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.directory.clone() else {
+            return;
+        };
+        // 已经在退了，别叠第二个定时器
+        if view.read(cx).is_closing() {
+            return;
+        }
+
+        // 用户系统里关了动效：立即移除。否则会留一层看不见的整屏遮罩继续吃点击
+        if cx.reduce_motion() {
+            self.remove_directory(cx);
+            return;
+        }
+
+        view.update(cx, |view, cx| view.begin_close(cx));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(directory::CLOSE_MS))
+                .await;
+            this.update(cx, |root, cx| root.finish_close(cx)).ok();
+        })
+        .detach();
+    }
+
+    // 退场动画时间的终点，由上面的定时器调回来
+    fn finish_close(&mut self, cx: &mut Context<Self>) {
+        let still_closing = self
+            .directory
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_closing());
+        // 动画期间用户又点开了目录，那这个新的不能删
+        if !still_closing {
+            return;
+        }
+        self.remove_directory(cx);
+    }
+
+    fn remove_directory(&mut self, cx: &mut Context<Self>) {
         self.directory = None;
         self.directory_subs.clear();
         cx.notify();
     }
 
     fn jump_to(&mut self, chapter: usize, cx: &mut Context<Self>) {
-        if let Route::Reading { book, .. } = &self.route {
-            let route = Route::Reading {
-                book: *book,
-                chapter,
-            };
-            self.navigate(route, cx);
-        }
+        let Route::Reading { book, .. } = &self.route else {
+            return;
+        };
+        let route = Route::Reading {
+            book: *book,
+            chapter,
+        };
+        self.replace(route, cx);
         self.close_directory(cx);
+    }
+
+    // 就地替换栈顶。跳章不是"又开了一页"，返回仍应回到书库而不是上一章
+    fn replace(&mut self, route: Route, cx: &mut Context<Self>) {
+        if self.route == route {
+            return;
+        }
+
+        let params = route.clone();
+        self.mutate(cx, move |root| {
+            if let Some(top) = root.history.last_mut() {
+                *top = route.clone();
+            }
+            root.route = route;
+        });
+        self.apply_route_params(&params, cx);
     }
 }
 
@@ -333,9 +389,7 @@ mod tests {
     // 断言"看得见的东西"：点书 → 阅读页且子 view 拿到参数；返回 → 书库且返回条消失
     #[gpui::test]
     fn opening_a_book_navigates_and_passes_params(cx: &mut TestAppContext) {
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
-        cx.run_until_parked();
+        let (handle, mut cx) = open_app(cx);
 
         assert!(cx.debug_bounds("shelf-page").is_some(), "初始应在书库");
         assert!(
@@ -406,7 +460,16 @@ mod tests {
         assert_eq!(chapter, 3, "导航后子 view 应拿到章");
     }
 
-    // 打开一本书并弹出目录，供下面两条测试复用
+    // 关掉动效再开窗：headless 里推不动动画帧，布局会停在起始位置，点不到目标
+    fn open_app(cx: &mut TestAppContext) -> (WindowHandle<Root>, VisualTestContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        (handle, visual)
+    }
+
+    // 打开一本书并弹出目录，供下面几条测试复用
     fn open_reading_and_directory(cx: &mut VisualTestContext) {
         let target = center_of(cx, "book-1");
         cx.simulate_click(target, Modifiers::none());
@@ -416,12 +479,10 @@ mod tests {
         cx.run_until_parked();
     }
 
-    // 跳章必须走 navigate：界面看起来对不代表历史对
+    // 跳章是"就地替换"当前页，不是压栈：返回要回书库，不能回上一章
     #[gpui::test]
-    fn directory_jumps_through_the_route_history(cx: &mut TestAppContext) {
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
-        cx.run_until_parked();
+    fn jumping_a_chapter_replaces_the_current_entry(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
 
         open_reading_and_directory(&mut cx);
         assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
@@ -446,26 +507,22 @@ mod tests {
         assert_eq!(book, Some(BookId(1)), "跳章后子 view 应拿到书");
         assert_eq!((rev, seen), (2, 2), "跳章这一版没被画出来");
 
-        // 关键断言：历史里多了一项，返回能回到跳章前
+        // 关键断言：历史长度没变，back 直接回书库
+        assert_eq!(
+            cx.read(|app| handle.read(app).expect("root is gone").history.len()),
+            2,
+            "跳章不该往历史里压新的一项"
+        );
         let target = center_of(&mut cx, "page-back");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
         let (route, _, _, _) = snapshot(&cx, handle);
-        assert_eq!(
-            route,
-            Route::Reading {
-                book: BookId(1),
-                chapter: 0
-            },
-            "返回应回到跳章前的那一章（说明跳章走了路由）"
-        );
+        assert_eq!(route, Route::Shelf, "返回应直接回书库，而不是上一章");
     }
 
     #[gpui::test]
     fn clicking_the_scrim_dismisses_the_directory(cx: &mut TestAppContext) {
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
-        cx.run_until_parked();
+        let (handle, mut cx) = open_app(cx);
 
         open_reading_and_directory(&mut cx);
         // 遮罩中心落在面板右侧空白处
@@ -493,9 +550,7 @@ mod tests {
     // occlude 生效：点面板里面的空白不该把浮层关掉
     #[gpui::test]
     fn clicking_inside_the_panel_keeps_it_open(cx: &mut TestAppContext) {
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
-        cx.run_until_parked();
+        let (_handle, mut cx) = open_app(cx);
 
         open_reading_and_directory(&mut cx);
         let panel = cx.debug_bounds("directory-panel").expect("panel not drawn");
@@ -512,9 +567,7 @@ mod tests {
     // 打开时给了焦点，Esc 才能收到
     #[gpui::test]
     fn escape_closes_the_directory(cx: &mut TestAppContext) {
-        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
-        let mut cx = VisualTestContext::from_window(handle.into(), cx);
-        cx.run_until_parked();
+        let (_handle, mut cx) = open_app(cx);
 
         open_reading_and_directory(&mut cx);
         assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
@@ -530,5 +583,42 @@ mod tests {
             cx.debug_bounds("reading-page").is_some(),
             "关掉目录后应仍在阅读页"
         );
+    }
+
+    // 退场要真播完才移除。这条不开 reduce_motion，走默认路径
+    #[gpui::test]
+    fn closing_the_directory_waits_for_the_animation(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        // 书卡与"目录"按钮位置固定，不受面板滑入的影响
+        let target = center_of(&mut cx, "book-1");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let target = center_of(&mut cx, "open-directory");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
+
+        // 遮罩是整屏的，位置和滑入动画无关
+        let scrim = center_of(&mut cx, "directory-scrim");
+        cx.simulate_click(scrim, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_some(),
+            "点遮罩应先进退场动画，不该立即消失"
+        );
+
+        cx.executor()
+            .advance_clock(Duration::from_millis(directory::CLOSE_MS + 40));
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_none(),
+            "动画时长到了，浮层应该被移除"
+        );
+        assert!(cx.debug_bounds("reading-page").is_some(), "应仍在阅读页");
     }
 }
