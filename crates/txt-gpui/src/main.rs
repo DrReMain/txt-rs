@@ -3,70 +3,61 @@
 
 mod assets;
 mod chrome;
+mod feature;
+mod route;
 mod theme;
 
 use assets::Assets;
-use gpui::{App, Context, Window, div, prelude::*, px};
+use gpui::{App, Context, Entity, Subscription, Window, div, prelude::*, px};
 use gpui_platform::application;
 
 use assets::FONT_FAMILY;
+use feature::reading::ReadingView;
+use feature::shelf::{ShelfEvent, ShelfView};
+use route::Route;
 use theme::tokens;
 
-// 两个页面的占位。L05 会把它换成真正的路由栈，现在只要能证明
-// "状态变了，界面跟着变" 就够。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page {
-    Shelf,
-    Reading,
-}
-
-impl Page {
-    fn other(self) -> Self {
-        match self {
-            Self::Shelf => Self::Reading,
-            Self::Reading => Self::Shelf,
-        }
-    }
-
-    fn heading(self) -> &'static str {
-        match self {
-            Self::Shelf => "书库",
-            Self::Reading => "阅读",
-        }
-    }
-
-    fn action(self) -> &'static str {
-        match self {
-            Self::Shelf => "去阅读",
-            Self::Reading => "回书库",
-        }
-    }
-}
-
+// 壳：持路由栈和两个子 view，只负责"分发 + 导航"，不负责页面内容
 struct Root {
-    // 导航栈：栈顶是当前页，永远非空
-    history: Vec<Page>,
+    route: Route,
+    // 导航栈：栈顶是当前位置，永远非空
+    history: Vec<Route>,
+    shelf: Entity<ShelfView>,
+    reading: Entity<ReadingView>,
     // 每次真正提交一次状态变更就 +1
     rev: u64,
     // render 实际消费到的版本号，测试据此判断"这一版有没有被画出来"
     seen_rev: u64,
+    // 订阅必须被持有：Subscription 一 drop 就退订，而且不报错
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Root {
-    fn new(_cx: &mut Context<Self>) -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let shelf = cx.new(ShelfView::new);
+        let reading = cx.new(ReadingView::new);
+
+        // 子 view 只发"用户点了哪本书"，导航决策留在这里
+        let subscription = cx.subscribe(&shelf, |this, _shelf, event: &ShelfEvent, cx| {
+            let ShelfEvent::Open(book) = event;
+            this.navigate(
+                Route::Reading {
+                    book: *book,
+                    chapter: 0,
+                },
+                cx,
+            );
+        });
+
         Self {
-            history: vec![Page::Shelf],
+            route: Route::Shelf,
+            history: vec![Route::Shelf],
+            shelf,
+            reading,
             rev: 0,
             seen_rev: 0,
+            _subscriptions: vec![subscription],
         }
-    }
-
-    fn current(&self) -> Page {
-        *self.history.last().expect("history never empties")
-    }
-
-    fn can_go_back(&self) -> bool {
-        self.history.len() > 1
     }
 
     fn mutate(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Self)) {
@@ -75,20 +66,46 @@ impl Root {
         cx.notify();
     }
 
-    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self.current() == page {
+    fn can_go_back(&self) -> bool {
+        self.history.len() > 1
+    }
+
+    // 把路由里的参数喂给对应子 view。
+    // 子 view 自己 notify，父级这里不需要跟着通知
+    fn apply_route_params(&mut self, route: &Route, cx: &mut Context<Self>) {
+        if let Route::Reading { book, chapter } = route {
+            self.reading
+                .update(cx, |view, cx| view.open(*book, *chapter, cx));
+        }
+    }
+
+    // 唯一导航入口：先喂参数，再提交路由。
+    // 反了会有一帧"路由已经是阅读页、子 view 还没拿到书"
+    fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        if self.route == route {
             return;
         }
-        self.mutate(cx, |root| root.history.push(page));
+
+        self.apply_route_params(&route, cx);
+        self.mutate(cx, |root| {
+            root.history.push(route.clone());
+            root.route = route;
+        });
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
         if !self.can_go_back() {
             return;
         }
+
         self.mutate(cx, |root| {
             root.history.pop();
+            root.route = root.history.last().cloned().expect("history never empties");
         });
+
+        // 返回后同样要把新栈顶的参数重新喂给子 view，否则界面还停在被离开的那一章
+        let route = self.route.clone();
+        self.apply_route_params(&route, cx);
     }
 }
 
@@ -100,26 +117,49 @@ impl Render for Root {
         let theme = theme::shell();
         let hover_bg = theme.surface_raised;
         let hover_fg = theme.text;
-        let page = self.current();
-        let can_back = self.can_go_back();
 
-        // 栈底时按钮仍占位（布局不跳），但置灰且不挂事件
-        let back = div()
-            .id("page-back")
-            .debug_selector(|| "page-back".into())
-            .px(px(tokens::S6))
-            .py(px(tokens::S3))
-            .rounded(px(tokens::R_PILL))
-            .text_sm()
-            .text_color(theme.text_muted);
-        let back = if can_back {
-            back.cursor_pointer()
+        // 两种 view 类型不同，先擦成 AnyElement 再分支
+        let body = match &self.route {
+            Route::Shelf => self.shelf.clone().into_any_element(),
+            Route::Reading { .. } => self.reading.clone().into_any_element(),
+        };
+
+        let mut content = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            // 底色只给内容区：根节点一铺，Mica / vibrancy 就被整片盖住
+            .bg(theme.bg)
+            .text_color(theme.text);
+
+        // 返回条只在能回退时出现：书库是栈底，不该顶着一条空工具条
+        if self.can_go_back() {
+            let back = div()
+                .id("page-back")
+                .debug_selector(|| "page-back".into())
+                .flex_none()
+                .cursor_pointer()
+                .px(px(tokens::S6))
+                .py(px(tokens::S3))
+                .rounded(px(tokens::R_PILL))
+                .text_sm()
+                .text_color(theme.text_muted)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                 .on_click(cx.listener(|this, _ev, _window, cx| this.back(cx)))
-                .child("返回")
-        } else {
-            back.opacity(0.35).child("返回")
-        };
+                .child("返回");
+
+            content = content.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(tokens::S8))
+                    .pt(px(tokens::S5))
+                    .child(back),
+            );
+        }
 
         div()
             .size_full()
@@ -128,59 +168,7 @@ impl Render for Root {
             .font_family(FONT_FAMILY)
             // 标题栏在 Windows / macOS 上是自绘的，在 Web 上是 0 高度
             .child(chrome::titlebar(window))
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(tokens::S6))
-                    // 底色只给内容区：根节点一铺，Mica / vibrancy 就被整片盖住
-                    .bg(theme.bg)
-                    .text_color(theme.text)
-                    .child(
-                        div()
-                            .debug_selector(move || {
-                                match page {
-                                    Page::Shelf => "page-shelf",
-                                    Page::Reading => "page-reading",
-                                }
-                                .into()
-                            })
-                            .text_3xl()
-                            .child(page.heading()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(tokens::S4))
-                            .child(back)
-                            .child(
-                                div()
-                                    .id("page-switch")
-                                    .debug_selector(|| "page-switch".into())
-                                    .cursor_pointer()
-                                    .px(px(tokens::S7))
-                                    .py(px(tokens::S3))
-                                    .rounded(px(tokens::R_PILL))
-                                    .bg(theme.surface)
-                                    .text_sm()
-                                    .text_color(theme.text_muted)
-                                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                                    // on_click 只给 &mut App，拿不到 Root；
-                                    // cx.listener 把 WeakEntity 装进闭包，回调时再 update
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        let next = this.current().other();
-                                        this.go(next, cx);
-                                    }))
-                                    .child(page.action()),
-                            ),
-                    ),
-            )
+            .child(content.child(body))
     }
 }
 
@@ -225,6 +213,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::route::BookId;
 
     // 取某个 selector 的中心点，没画出来就 panic 并报出是谁
     fn center_of(cx: &mut VisualTestContext, id: &'static str) -> Point<Pixels> {
@@ -233,57 +222,63 @@ mod tests {
             .center()
     }
 
-    // (提交的版本, 画出来的版本)。两者相等才说明"改的东西真的上屏了"
-    fn revisions(cx: &VisualTestContext, handle: WindowHandle<Root>) -> (u64, u64) {
+    // (路由, 阅读页拿到的书, 提交版本, 绘制版本)
+    fn snapshot(
+        cx: &VisualTestContext,
+        handle: WindowHandle<Root>,
+    ) -> (Route, Option<BookId>, u64, u64) {
         cx.read(|app| {
             let root = handle.read(app).expect("root view is gone");
-            (root.rev, root.seen_rev)
+            (
+                root.route.clone(),
+                root.reading.read(app).book(),
+                root.rev,
+                root.seen_rev,
+            )
         })
     }
 
-    // 断言"看得见的东西"：每次点击后，当前页面的 selector 必须出现；
-    // 同时版本号必须被 render 消费，否则就是改了状态没上屏。
+    // 断言"看得见的东西"：点书 → 阅读页且子 view 拿到参数；返回 → 书库且返回条消失
     #[gpui::test]
-    fn navigation_moves_between_pages_and_back(cx: &mut TestAppContext) {
+    fn opening_a_book_navigates_and_passes_params(cx: &mut TestAppContext) {
         let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         cx.run_until_parked();
 
-        assert!(cx.debug_bounds("page-shelf").is_some(), "初始应停在书库");
-        assert_eq!(revisions(&cx, handle), (0, 0));
-
-        // 栈底：返回按钮占位但不响应
-        let back = center_of(&mut cx, "page-back");
-        cx.simulate_click(back, Modifiers::none());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("page-shelf").is_some(), "栈底不该能返回");
-        assert_eq!(revisions(&cx, handle), (0, 0), "无效返回不该提交新版本");
-
-        let switch = center_of(&mut cx, "page-switch");
-        cx.simulate_click(switch, Modifiers::none());
-        cx.run_until_parked();
+        assert!(cx.debug_bounds("shelf-page").is_some(), "初始应在书库");
         assert!(
-            cx.debug_bounds("page-reading").is_some(),
-            "点击后没切到阅读页"
+            cx.debug_bounds("page-back").is_none(),
+            "书库是栈底，不该有返回条"
         );
+        assert_eq!(snapshot(&cx, handle), (Route::Shelf, None, 0, 0));
+
+        let target = center_of(&mut cx, "book-1");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("reading-page").is_some(), "没切到阅读页");
+        assert!(cx.debug_bounds("page-back").is_some(), "阅读页应有返回条");
+        let (route, book, rev, seen) = snapshot(&cx, handle);
         assert_eq!(
-            revisions(&cx, handle),
-            (1, 1),
-            "状态变了，但这一版没被画出来"
+            route,
+            Route::Reading {
+                book: BookId(1),
+                chapter: 0
+            }
         );
+        assert_eq!(book, Some(BookId(1)), "路由变了，但子 view 没拿到参数");
+        assert_eq!((rev, seen), (1, 1), "状态变了，但这一版没被画出来");
 
         let back = center_of(&mut cx, "page-back");
         cx.simulate_click(back, Modifiers::none());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("page-shelf").is_some(), "返回没回到书库");
-        assert_eq!(revisions(&cx, handle), (2, 2));
 
-        // 再返回一次：栈里只剩书库，仍应停在书库且不产生新版本
-        let back = center_of(&mut cx, "page-back");
-        cx.simulate_click(back, Modifiers::none());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("page-shelf").is_some(), "栈被弹空了");
-        assert_eq!(revisions(&cx, handle), (2, 2), "空栈返回不该提交新版本");
+        assert!(cx.debug_bounds("shelf-page").is_some(), "没返回书库");
+        assert!(
+            cx.debug_bounds("page-back").is_none(),
+            "回到栈底后返回条该消失"
+        );
+        assert_eq!(snapshot(&cx, handle), (Route::Shelf, Some(BookId(1)), 2, 2));
     }
 
     // 提交语义不需要窗口：直接建 entity 更干净
@@ -291,14 +286,9 @@ mod tests {
     fn no_op_navigation_does_not_commit(cx: &mut TestAppContext) {
         let root = cx.new(Root::new);
 
-        // 去往当前页
-        cx.update(|app| {
-            root.update(app, |root, cx| {
-                let current = root.current();
-                root.go(current, cx);
-            });
-        });
-        assert_eq!(cx.update(|app| root.read(app).rev), 0, "同页不该提交新版本");
+        // 去往当前路由
+        cx.update(|app| root.update(app, |root, cx| root.navigate(Route::Shelf, cx)));
+        assert_eq!(cx.update(|app| root.read(app).rev), 0, "同路由不该提交");
 
         // 栈底返回
         cx.update(|app| root.update(app, |root, cx| root.back(cx)));
@@ -309,15 +299,18 @@ mod tests {
             "历史栈不能为空"
         );
 
-        // 换页、再返回：各提交一版
-        cx.update(|app| root.update(app, |root, cx| root.go(Page::Reading, cx)));
-        assert_eq!(cx.update(|app| root.read(app).rev), 1, "换页应当提交一版");
-        cx.update(|app| root.update(app, |root, cx| root.back(cx)));
-        assert_eq!(cx.update(|app| root.read(app).rev), 2, "返回应当提交一版");
-        assert_eq!(
-            cx.update(|app| root.read(app).current()),
-            Page::Shelf,
-            "返回后应回到书库"
-        );
+        // 换路由：提交一版，并把参数喂给子 view
+        let target = Route::Reading {
+            book: BookId(2),
+            chapter: 3,
+        };
+        cx.update(|app| root.update(app, |root, cx| root.navigate(target, cx)));
+        assert_eq!(cx.update(|app| root.read(app).rev), 1, "换路由应当提交一版");
+        let (book, chapter) = cx.update(|app| {
+            let view = root.read(app).reading.read(app);
+            (view.book(), view.chapter())
+        });
+        assert_eq!(book, Some(BookId(2)), "导航后子 view 应拿到书");
+        assert_eq!(chapter, 3, "导航后子 view 应拿到章");
     }
 }
