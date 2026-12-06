@@ -24,6 +24,8 @@ pub struct Theme {
     pub accent_ring: Hsla,
     pub danger: Hsla,
     pub danger_pressed: Hsla,
+    // 浮层遮罩：压暗下层内容，本身不是可见色块
+    pub scrim: Hsla,
 }
 
 fn c(hex: u32) -> Hsla {
@@ -42,6 +44,7 @@ static SHELL: LazyLock<Theme> = LazyLock::new(|| Theme {
     accent_ring: c(t::BLUE).alpha(0.55),
     danger: c(t::DANGER),
     danger_pressed: c(t::DANGER_PRESSED),
+    scrim: c(t::VOID).opacity(0.5),
 });
 
 pub fn shell() -> &'static Theme {

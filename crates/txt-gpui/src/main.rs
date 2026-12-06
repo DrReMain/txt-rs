@@ -8,10 +8,13 @@ mod route;
 mod theme;
 
 use assets::Assets;
-use gpui::{App, Context, Entity, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, DismissEvent, Entity, Focusable, Subscription, Window, div, prelude::*, px,
+};
 use gpui_platform::application;
 
 use assets::FONT_FAMILY;
+use feature::directory::{DirectoryEvent, DirectoryView};
 use feature::reading::ReadingView;
 use feature::shelf::{ShelfEvent, ShelfView};
 use route::Route;
@@ -24,6 +27,9 @@ struct Root {
     history: Vec<Route>,
     shelf: Entity<ShelfView>,
     reading: Entity<ReadingView>,
+    // Some = 开着，None = 关着。不再另设 is_open，避免两份真相
+    directory: Option<Entity<DirectoryView>>,
+    directory_subs: Vec<Subscription>,
     // 每次真正提交一次状态变更就 +1
     rev: u64,
     // render 实际消费到的版本号，测试据此判断"这一版有没有被画出来"
@@ -54,6 +60,8 @@ impl Root {
             history: vec![Route::Shelf],
             shelf,
             reading,
+            directory: None,
+            directory_subs: Vec::new(),
             rev: 0,
             seen_rev: 0,
             _subscriptions: vec![subscription],
@@ -107,6 +115,59 @@ impl Root {
         let route = self.route.clone();
         self.apply_route_params(&route, cx);
     }
+
+    fn toggle_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.directory.is_some() {
+            self.close_directory(cx);
+        } else {
+            self.open_directory(window, cx);
+        }
+    }
+
+    fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Route::Reading { book, chapter } = &self.route else {
+            return;
+        };
+
+        let view = cx.new(|cx| DirectoryView::new(*book, *chapter, cx));
+
+        let mut subs = Vec::new();
+        // 浮层请求关闭
+        subs.push(cx.subscribe(&view, |this, _view, _: &DismissEvent, cx| {
+            this.close_directory(cx);
+        }));
+        // 选中章节：走导航，让 back 能回到跳转前
+        subs.push(
+            cx.subscribe(&view, |this, _view, event: &DirectoryEvent, cx| {
+                let DirectoryEvent::Jump(chapter) = event;
+                this.jump_to(*chapter, cx);
+            }),
+        );
+
+        self.directory = Some(view.clone());
+        self.directory_subs = subs;
+
+        // track_focus 只是登记"能聚焦"，不主动给焦点；不给焦点，Esc 收不到
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_directory(&mut self, cx: &mut Context<Self>) {
+        self.directory = None;
+        self.directory_subs.clear();
+        cx.notify();
+    }
+
+    fn jump_to(&mut self, chapter: usize, cx: &mut Context<Self>) {
+        if let Route::Reading { book, .. } = &self.route {
+            let route = Route::Reading {
+                book: *book,
+                chapter,
+            };
+            self.navigate(route, cx);
+        }
+        self.close_directory(cx);
+    }
 }
 
 impl Render for Root {
@@ -133,8 +194,20 @@ impl Render for Root {
             .bg(theme.bg)
             .text_color(theme.text);
 
-        // 返回条只在能回退时出现：书库是栈底，不该顶着一条空工具条
+        // 工具条：返回（能回退时）+ 目录（阅读页）。两者都没有就不画，避免空条
+        let in_reading = matches!(&self.route, Route::Reading { .. });
+        let mut bar = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(tokens::S4))
+            .px(px(tokens::S8))
+            .pt(px(tokens::S5));
+
+        let mut has_bar = false;
         if self.can_go_back() {
+            has_bar = true;
             let back = div()
                 .id("page-back")
                 .debug_selector(|| "page-back".into())
@@ -148,17 +221,36 @@ impl Render for Root {
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                 .on_click(cx.listener(|this, _ev, _window, cx| this.back(cx)))
                 .child("返回");
+            bar = bar.child(back);
+        }
 
-            content = content.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px(px(tokens::S8))
-                    .pt(px(tokens::S5))
-                    .child(back),
-            );
+        if in_reading {
+            has_bar = true;
+            let directory = div()
+                .id("open-directory")
+                .debug_selector(|| "open-directory".into())
+                .flex_none()
+                .cursor_pointer()
+                .px(px(tokens::S6))
+                .py(px(tokens::S3))
+                .rounded(px(tokens::R_PILL))
+                .text_sm()
+                .text_color(theme.text_muted)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .on_click(cx.listener(|this, _ev, window, cx| this.toggle_directory(window, cx)))
+                .child("目录");
+            bar = bar.child(div().flex_1()).child(directory);
+        }
+
+        if has_bar {
+            content = content.child(bar);
+        }
+
+        content = content.child(body);
+
+        // 浮层放最后一个：同层里后画的盖在上面，不需要 z-index
+        if let Some(directory) = &self.directory {
+            content = content.child(directory.clone());
         }
 
         div()
@@ -168,7 +260,7 @@ impl Render for Root {
             .font_family(FONT_FAMILY)
             // 标题栏在 Windows / macOS 上是自绘的，在 Web 上是 0 高度
             .child(chrome::titlebar(window))
-            .child(content.child(body))
+            .child(content)
     }
 }
 
@@ -312,5 +404,131 @@ mod tests {
         });
         assert_eq!(book, Some(BookId(2)), "导航后子 view 应拿到书");
         assert_eq!(chapter, 3, "导航后子 view 应拿到章");
+    }
+
+    // 打开一本书并弹出目录，供下面两条测试复用
+    fn open_reading_and_directory(cx: &mut VisualTestContext) {
+        let target = center_of(cx, "book-1");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let target = center_of(cx, "open-directory");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    // 跳章必须走 navigate：界面看起来对不代表历史对
+    #[gpui::test]
+    fn directory_jumps_through_the_route_history(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        open_reading_and_directory(&mut cx);
+        assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
+
+        let target = center_of(&mut cx, "chapter-2");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_none(),
+            "选完章该关掉目录"
+        );
+        let (route, book, rev, seen) = snapshot(&cx, handle);
+        assert_eq!(
+            route,
+            Route::Reading {
+                book: BookId(1),
+                chapter: 2
+            },
+            "跳章后路由没变"
+        );
+        assert_eq!(book, Some(BookId(1)), "跳章后子 view 应拿到书");
+        assert_eq!((rev, seen), (2, 2), "跳章这一版没被画出来");
+
+        // 关键断言：历史里多了一项，返回能回到跳章前
+        let target = center_of(&mut cx, "page-back");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let (route, _, _, _) = snapshot(&cx, handle);
+        assert_eq!(
+            route,
+            Route::Reading {
+                book: BookId(1),
+                chapter: 0
+            },
+            "返回应回到跳章前的那一章（说明跳章走了路由）"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_the_scrim_dismisses_the_directory(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        open_reading_and_directory(&mut cx);
+        // 遮罩中心落在面板右侧空白处
+        let scrim = center_of(&mut cx, "directory-scrim");
+        cx.simulate_click(scrim, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_none(),
+            "点外部没关掉目录"
+        );
+        assert!(
+            cx.debug_bounds("reading-page").is_some(),
+            "关掉目录后应仍在阅读页"
+        );
+        assert_eq!(
+            snapshot(&cx, handle).0,
+            Route::Reading {
+                book: BookId(1),
+                chapter: 0
+            }
+        );
+    }
+
+    // occlude 生效：点面板里面的空白不该把浮层关掉
+    #[gpui::test]
+    fn clicking_inside_the_panel_keeps_it_open(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        open_reading_and_directory(&mut cx);
+        let panel = cx.debug_bounds("directory-panel").expect("panel not drawn");
+        let inside = gpui::point(panel.origin.x + px(8.), panel.origin.y + px(8.));
+        cx.simulate_click(inside, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_some(),
+            "点面板内部不该关掉浮层（occlude 丢了）"
+        );
+    }
+
+    // 打开时给了焦点，Esc 才能收到
+    #[gpui::test]
+    fn escape_closes_the_directory(cx: &mut TestAppContext) {
+        let handle = cx.open_window(size(px(1280.), px(720.)), |_window, cx| Root::new(cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.run_until_parked();
+
+        open_reading_and_directory(&mut cx);
+        assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("directory-scrim").is_none(),
+            "Esc 没关掉目录（多半是打开时没给焦点）"
+        );
+        assert!(
+            cx.debug_bounds("reading-page").is_some(),
+            "关掉目录后应仍在阅读页"
+        );
     }
 }
