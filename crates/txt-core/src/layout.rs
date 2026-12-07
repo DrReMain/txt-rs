@@ -14,14 +14,12 @@ pub struct Viewport {
     pub height: f32,
 }
 
-/// 一套排版参数。字号、行高、段距都要进行表的缓存键，否则换字号会命中旧行表
+/// 一套排版参数。字号与行高都要进表的缓存键，否则换字号会命中旧行表
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TypeStyle {
     pub font_size: f32,
     /// 行高 = 字号的倍数
     pub line_height: f32,
-    /// 段与段之间的空隙
-    pub para_gap: f32,
 }
 
 impl TypeStyle {
@@ -183,7 +181,6 @@ mod tests {
         TypeStyle {
             font_size: 17.,
             line_height: 1.9,
-            para_gap: 12.,
         }
     }
 

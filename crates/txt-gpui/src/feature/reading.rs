@@ -19,8 +19,8 @@ const PAD_X: f32 = 40.;
 const PAD_Y: f32 = 56.;
 
 // 行高倍数、段距固定，字号可调。行高取整在 `TypeStyle::line_px` 里做
+// 段距必须正好一行：几何上"第 n 行就落在 n × line_px"，行表才不会和画面错位
 const LINE_HEIGHT: f32 = 1.9;
-const PARA_GAP: f32 = 12.;
 
 // 字号档位：14–28 整数。太小伤眼，太大一屏放不下几行
 pub const FONT_SIZE_MIN: f32 = 14.;
@@ -93,6 +93,9 @@ pub struct ReadingView {
     pending: Option<OpenAt>,
     // `pending == Top` 时要定位到的锚点字节（章内）
     anchor: u32,
+    // 上一次排版用的窗口尺寸。窗口缩放不经过任何状态变更，
+    // 只能靠 bounds 观察者把行表作废，否则元素树不重画、正文宽度永远停在旧值
+    viewport: (f32, f32),
 }
 
 impl EventEmitter<ReadingEvent> for ReadingView {}
@@ -122,7 +125,35 @@ impl ReadingView {
             line_px: 0.,
             pending: Some(OpenAt::Top),
             anchor: 0,
+            viewport: (0., 0.),
         }
+    }
+
+    // 窗口缩放不是"状态变更"：gpui 只会重排元素树、不会重跑 render，
+    // 于是写死在元素上的正文宽度与裁切高度会一直停在旧值。
+    // 订阅 bounds 变化，把行表作废、以当前顶部行首字节为锚重排一次
+    pub fn watch_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_bounds_changed(window, cx)
+        })
+        .detach();
+    }
+
+    fn on_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let size = window.viewport_size();
+        let now = (f32::from(size.width), f32::from(size.height));
+        if (now.0 - self.viewport.0).abs() < 0.5 && (now.1 - self.viewport.1).abs() < 0.5 {
+            return;
+        }
+        // 缩放和改字号是同一件事：排版参数变了，锚点必须是"读者正看着的那一行"
+        let anchor = self.metrics.top_byte(self.window);
+        self.viewport = now;
+        self.metrics = ChapterMetrics::new();
+        self.measured = 0;
+        self.anchor = anchor;
+        self.layout_key = None;
+        self.pending = Some(OpenAt::Top);
+        cx.notify();
     }
 
     // 父级传参的唯一入口：正文由 Root 从数据层取好再交进来，view 自己不做查找
@@ -241,6 +272,7 @@ impl ReadingView {
         }
         let line_px = (self.font_size * LINE_HEIGHT).round();
         let rows = layout::rows_per_page(body_h, line_px);
+        self.viewport = (window_w, f32::from(viewport_size.height));
         self.text_w = text_w;
         self.column_w = column_w;
         self.rows = rows;
@@ -291,6 +323,9 @@ impl ReadingView {
             for start in starts {
                 self.metrics.push(para.start + start);
             }
+            // 段末的那一行留白也算一行。行表按"行号 × 行高"推位置，
+            // 少记这一行，画面就会比模型往上跑，最后一行被切掉半截
+            self.metrics.push(para.start + para.text.len() as u32);
             self.measured += 1;
         }
         if self.measured >= self.paras.len() {
@@ -318,10 +353,20 @@ impl ReadingView {
         self.metrics.rows()
     }
 
+    #[cfg(test)]
+    pub fn paragraph_start(&self, index: usize) -> u32 {
+        self.paras[index].start
+    }
+
     // 一屏的裁切高度：上内边距 + 整行，不含底部留白
     #[cfg(test)]
     pub fn page_height(&self) -> f32 {
         PAD_Y + self.rows as f32 * self.line_px
+    }
+
+    #[cfg(test)]
+    pub fn line_px_for_probe(&self) -> f32 {
+        self.line_px
     }
 
     #[cfg(test)]
@@ -411,8 +456,9 @@ impl Render for ReadingView {
         let sheet = paper::get(self.paper);
 
         let row_offset = self.window.row_start as f32 * self.line_px;
-        // 裁切高度必须是"上内边距 + 整行"，否则最后一行会露出半截
-        let clip_h = PAD_Y + self.rows as f32 * self.line_px;
+        // 裁切框只框住"整行"：上留白留在框外面，否则窗口顶部那一行的上一行
+        // 会从留白里探进来半行，看着就像翻页后重复了一行
+        let clip_h = self.rows as f32 * self.line_px;
 
         let content = if self.paras.is_empty() {
             div()
@@ -429,7 +475,10 @@ impl Render for ReadingView {
             div()
                 .w_full()
                 .h(px(clip_h))
+                .mt(px(PAD_Y))
                 .flex_none()
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .debug_selector(|| "reading-clip".into())
                 .child(
@@ -437,19 +486,22 @@ impl Render for ReadingView {
                         .w(px(column_w))
                         .mx_auto()
                         .flex_none()
-                        .pt(px(PAD_Y - row_offset))
-                        .pb(px(PAD_Y))
+                        // 负偏移把整章往上推：第 row_start 行正好落在裁切框顶端
+                        .mt(px(-row_offset))
                         .px(px(PAD_X))
                         .flex()
                         .flex_col()
-                        .gap(px(PARA_GAP))
                         .debug_selector(|| "reading-column".into())
-                        .children(self.paras[..shown].iter().map(|para| {
+                        .children(self.paras[..shown].iter().enumerate().map(|(index, para)| {
                             div()
                                 .w_full()
                                 .flex_none()
+                                .debug_selector(move || format!("para-{index}"))
                                 .text_size(px(self.font_size))
                                 .line_height(px(self.line_px))
+                                // 段末留白用 padding 而不是容器 gap：gap 不进行表，
+                                // 而 padding 正好等于一行，几何与行表一一对应
+                                .pb(px(self.line_px))
                                 .text_color(sheet.ink)
                                 .child(para.text.clone())
                         })),

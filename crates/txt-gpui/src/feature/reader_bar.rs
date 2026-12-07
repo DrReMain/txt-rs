@@ -63,6 +63,22 @@ impl ReaderBar {
         }
     }
 
+    // 进度要跟着翻页实时变：Root 每翻一页就把新值推进来，胶囊自己不猜
+    pub fn set_progress(&mut self, title: String, percent: f32, cx: &mut Context<Self>) {
+        let percent = percent.clamp(0., 1.);
+        if self.title == title && (self.percent - percent).abs() < 0.0005 {
+            return;
+        }
+        self.title = title;
+        self.percent = percent;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn percent(&self) -> f32 {
+        self.percent
+    }
+
     fn animation(&self) -> (Animation, bool) {
         if self.closing {
             let anim =
