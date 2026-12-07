@@ -11,21 +11,34 @@ use crate::ui::button::tool_button;
 use crate::ui::overlay::OverlayView;
 
 const OPEN_MS: u64 = 200;
-// 胶囊距内容区底边的高度
-const PILL_BOTTOM: f32 = 40.;
+// 两颗胶囊各自的进场 id：同一帧里两个元素共用 id 会互相干扰动画状态
+const TOP_IN: &str = "reader-bar-top-in";
+const TOP_OUT: &str = "reader-bar-top-out";
+const BOTTOM_IN: &str = "reader-bar-bottom-in";
+const BOTTOM_OUT: &str = "reader-bar-bottom-out";
 
-// 胶囊里能做的四件事。纸张与搜索本期只占位
+// 胶囊距内容区上下边的高度
+const EDGE_INSET: f32 = 36.;
+// 进度条宽度
+const TRACK_W: f32 = 132.;
+
+// 胶囊里能做的五件事。纸张与搜索本期只占位
 pub enum ReaderBarEvent {
     Back,
     Directory,
     Paper,
+    FontSize,
     Search,
 }
 
-// 阅读页的工具胶囊：默认不出现，点正文中间热区才浮出来
+// 阅读页的浮层：上面一颗放操作，下面一颗放"整本书读到哪了"。
+// 默认都不出现，点正文中间热区才浮出来
 pub struct ReaderBar {
     focus: FocusHandle,
     closing: bool,
+    // 当前章标题与整本进度，由 Root 从阅读页取来喂进来
+    title: String,
+    percent: f32,
 }
 
 impl EventEmitter<ReaderBarEvent> for ReaderBar {}
@@ -40,10 +53,12 @@ impl Focusable for ReaderBar {
 }
 
 impl ReaderBar {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(title: String, percent: f32, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             closing: false,
+            title,
+            percent: percent.clamp(0., 1.),
         }
     }
 
@@ -57,6 +72,58 @@ impl ReaderBar {
                 Animation::new(Duration::from_millis(OPEN_MS)).with_easing(gpui::ease_in_out);
             (anim, false)
         }
+    }
+
+    // 下面那颗：当前章标题 + 进度条 + 百分比
+    fn progress_pill(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+        let percent_text = format!("{:.0}%", self.percent * 100.);
+        let width = px(TRACK_W);
+
+        div()
+            .id("reader-bar-progress")
+            .debug_selector(|| "reader-bar-progress".into())
+            .occlude()
+            .flex()
+            // 上下结构：上一行是章标题，下一行是进度条 + 百分比
+            .flex_col()
+            .items_center()
+            .gap(px(tokens::S3))
+            .px(px(tokens::S6))
+            .py(px(tokens::S4))
+            .rounded(px(tokens::R_PILL))
+            // 胶囊浮在纸上：用近乎不透明的深底压住正文，别让字透上来
+            .bg(theme.bg.opacity(0.92))
+            .border(px(1.))
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.text_muted)
+            .child(
+                // 章标题可能很长：给个上限再截断，别把胶囊撑破
+                div().max_w(px(260.)).truncate().child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(tokens::S2))
+                    .child(
+                        // 轨道自己画，填充按百分比算宽度
+                        div()
+                            .w(width)
+                            .h(px(3.))
+                            .rounded(px(2.))
+                            .bg(theme.text_muted.opacity(0.35))
+                            .child(
+                                div()
+                                    .w(px(TRACK_W * self.percent))
+                                    .h_full()
+                                    .rounded(px(2.))
+                                    .bg(theme.text),
+                            ),
+                    )
+                    .child(div().text_color(theme.text).child(percent_text)),
+            )
     }
 }
 
@@ -80,13 +147,14 @@ impl Render for ReaderBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::shell();
         let (anim, reversed) = self.animation();
-        let anim_id = if reversed {
-            "reader-bar-out"
+        let (top_id, bottom_id) = if reversed {
+            (TOP_OUT, BOTTOM_OUT)
         } else {
-            "reader-bar-in"
+            (TOP_IN, BOTTOM_IN)
         };
         let progress = move |delta: f32| if reversed { 1. - delta } else { delta };
-        let pill_progress = progress;
+        let top_progress = progress;
+        let bottom_progress = progress;
         let interactive = !self.closing;
 
         // 透明的整屏层：点空白处收起胶囊。不放底色，正文照常可见
@@ -105,7 +173,55 @@ impl Render for ReaderBar {
             );
         }
 
-        // 外层直接是 flex 的底对齐容器：不给中间再套一层"高度为 0 的 absolute"，
+        let top =
+            div()
+                .id("reader-bar")
+                .debug_selector(|| "reader-bar".into())
+                .occlude()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens::S2))
+                .px(px(tokens::S3))
+                .py(px(tokens::S2))
+                .rounded(px(tokens::R_PILL))
+                .bg(theme.bg.opacity(0.92))
+                .border(px(1.))
+                .border_color(theme.border)
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::rgba(0x000000e6).into(),
+                    offset: gpui::point(px(0.), px(8.)),
+                    blur_radius: px(28.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, _window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.emit(DismissEvent);
+                    }
+                }))
+                .child(
+                    tool_button("reader-back", "返回").on_click(
+                        cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Back)),
+                    ),
+                )
+                .child(tool_button("reader-directory", "目录").on_click(
+                    cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Directory)),
+                ))
+                .child(tool_button("reader-paper", "纸张").on_click(
+                    cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Paper)),
+                ))
+                .child(tool_button("reader-font", "字号").on_click(
+                    cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::FontSize)),
+                ))
+                .child(tool_button("reader-search", "搜索").on_click(
+                    cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Search)),
+                ));
+
+        let bottom = self.progress_pill(theme);
+
+        // 外层直接是 flex 的"上下贴边"容器：不给中间再套一层高度为 0 的 absolute，
         // 否则胶囊会从容器底边往下长，长到内容区外面去
         div()
             .absolute()
@@ -115,55 +231,19 @@ impl Render for ReaderBar {
             .flex()
             .flex_col()
             .items_center()
-            .justify_end()
-            .pb(px(PILL_BOTTOM))
+            .justify_between()
+            .py(px(EDGE_INSET))
             .font_family(FONT_FAMILY)
             .child(clear)
-            .child(
-                div()
-                    .id("reader-bar")
-                    .debug_selector(|| "reader-bar".into())
-                    .occlude()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(tokens::S2))
-                    .px(px(tokens::S3))
-                    .py(px(tokens::S2))
-                    .rounded(px(tokens::R_PILL))
-                    .bg(theme.surface_raised)
-                    .border(px(1.))
-                    .border_color(theme.border)
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::rgba(0x000000e6).into(),
-                        offset: gpui::point(px(0.), px(8.)),
-                        blur_radius: px(28.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .track_focus(&self.focus)
-                    .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, _window, cx| {
-                        if ev.keystroke.key == "escape" {
-                            cx.emit(DismissEvent);
-                        }
-                    }))
-                    .child(tool_button("reader-back", "返回").on_click(
-                        cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Back)),
-                    ))
-                    .child(tool_button("reader-directory", "目录").on_click(
-                        cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Directory)),
-                    ))
-                    .child(tool_button("reader-paper", "纸张").on_click(
-                        cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Paper)),
-                    ))
-                    .child(tool_button("reader-search", "搜索").on_click(
-                        cx.listener(|_this, _ev, _window, cx| cx.emit(ReaderBarEvent::Search)),
-                    ))
-                    .with_animation(anim_id, anim, move |el, delta| {
-                        let t = pill_progress(delta);
-                        // 从下方 16px 浮上来，同时淡入
-                        el.opacity(t).mb(px(-16. * (1. - t)))
-                    }),
-            )
+            .child(top.with_animation(top_id, anim.clone(), move |el, delta| {
+                let t = top_progress(delta);
+                // 从上方 12px 落下来，同时淡入
+                el.opacity(t).mt(px(-12. * (1. - t)))
+            }))
+            .child(bottom.with_animation(bottom_id, anim, move |el, delta| {
+                let t = bottom_progress(delta);
+                // 从下方 12px 浮上来，同时淡入
+                el.opacity(t).mb(px(-12. * (1. - t)))
+            }))
     }
 }

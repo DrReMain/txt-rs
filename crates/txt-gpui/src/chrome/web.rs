@@ -24,3 +24,6 @@ pub fn titlebar(_window: &Window) -> AnyElement {
     // 占 0 高度，让 Root 的 flex_col 结构在三个平台保持一致
     div().h(px(0.)).w_full().into_any_element()
 }
+
+// 浏览器里没有自绘标题栏，排版算可用高度时要扣 0
+pub const TITLEBAR_H: f32 = 0.;

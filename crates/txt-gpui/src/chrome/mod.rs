@@ -14,17 +14,17 @@ use gpui::{App, Bounds, Pixels, Size, div, img, prelude::*, px, size};
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::{titlebar, window_options};
+pub use windows::{TITLEBAR_H, titlebar, window_options};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{titlebar, window_options};
+pub use macos::{TITLEBAR_H, titlebar, window_options};
 
 #[cfg(target_family = "wasm")]
 mod web;
 #[cfg(target_family = "wasm")]
-pub use web::{titlebar, window_options};
+pub use web::{TITLEBAR_H, titlebar, window_options};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn install_app_menu(cx: &mut App) {
