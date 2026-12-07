@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Window, div, prelude::*, px,
+    KeyDownEvent, MouseButton, Window, div, prelude::*, px, relative,
 };
 
 use crate::assets::FONT_FAMILY;
@@ -17,10 +17,11 @@ const TOP_OUT: &str = "reader-bar-top-out";
 const BOTTOM_IN: &str = "reader-bar-bottom-in";
 const BOTTOM_OUT: &str = "reader-bar-bottom-out";
 
-// 胶囊距内容区上下边的高度
-const EDGE_INSET: f32 = 36.;
-// 进度条宽度
-const TRACK_W: f32 = 132.;
+// 胶囊距内容区上下边的高度。要小于阅读页的上下留白，
+// 这样胶囊浮在留白里、不会盖住第一行或最后一行
+const EDGE_INSET: f32 = 14.;
+// 进度胶囊固定占窗口宽度的九成：宽度稳定，读者眼睛不用每次找它
+const PROGRESS_PILL_RATIO: f32 = 0.9;
 
 // 胶囊里能做的五件事。纸张与搜索本期只占位
 pub enum ReaderBarEvent {
@@ -74,55 +75,63 @@ impl ReaderBar {
         }
     }
 
-    // 下面那颗：当前章标题 + 进度条 + 百分比
+    // 下面那颗：当前章标题 + 进度条 + 百分比。宽度固定为窗口的九成
     fn progress_pill(&self, theme: &crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
         let percent_text = format!("{:.0}%", self.percent * 100.);
-        let width = px(TRACK_W);
+        // 0% 时给一点点宽度，填充条不会缩没
+        let filled = self.percent.max(0.001);
 
         div()
             .id("reader-bar-progress")
             .debug_selector(|| "reader-bar-progress".into())
             .occlude()
+            .flex_none()
             .flex()
             // 上下结构：上一行是章标题，下一行是进度条 + 百分比
             .flex_col()
             .items_center()
             .gap(px(tokens::S3))
-            .px(px(tokens::S6))
-            .py(px(tokens::S4))
+            .w(relative(PROGRESS_PILL_RATIO))
+            .px(px(tokens::S7))
+            .py(px(tokens::S5))
             .rounded(px(tokens::R_PILL))
             // 胶囊浮在纸上：用近乎不透明的深底压住正文，别让字透上来
-            .bg(theme.bg.opacity(0.92))
+            .bg(theme.bg)
             .border(px(1.))
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.text_muted)
             .child(
-                // 章标题可能很长：给个上限再截断，别把胶囊撑破
-                div().max_w(px(260.)).truncate().child(self.title.clone()),
+                // 章标题可能很长：单行截断，左右留出内边距再截
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(div().truncate().child(self.title.clone())),
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(tokens::S2))
+                    .gap(px(tokens::S3))
                     .child(
-                        // 轨道自己画，填充按百分比算宽度
+                        // 轨道自己画，填充按百分比取宽
                         div()
-                            .w(width)
+                            .flex_1()
                             .h(px(3.))
                             .rounded(px(2.))
                             .bg(theme.text_muted.opacity(0.35))
                             .child(
                                 div()
-                                    .w(px(TRACK_W * self.percent))
+                                    .w(relative(filled))
                                     .h_full()
                                     .rounded(px(2.))
                                     .bg(theme.text),
                             ),
                     )
-                    .child(div().text_color(theme.text).child(percent_text)),
+                    .child(div().flex_none().text_color(theme.text).child(percent_text)),
             )
     }
 }
@@ -178,6 +187,7 @@ impl Render for ReaderBar {
                 .id("reader-bar")
                 .debug_selector(|| "reader-bar".into())
                 .occlude()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -185,7 +195,7 @@ impl Render for ReaderBar {
                 .px(px(tokens::S3))
                 .py(px(tokens::S2))
                 .rounded(px(tokens::R_PILL))
-                .bg(theme.bg.opacity(0.92))
+                .bg(theme.bg)
                 .border(px(1.))
                 .border_color(theme.border)
                 .shadow(vec![gpui::BoxShadow {

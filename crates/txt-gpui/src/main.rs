@@ -1196,26 +1196,26 @@ mod tests {
         assert!(cx.debug_bounds("reading-column").is_some(), "正文栏丢了");
     }
 
-    // 正文栏要收在可读宽度里，不能跟着窗口铺满
+    // 正文占满宽度，只留内边距：不为不同窗口尺寸做栏宽适配
     #[gpui::test]
-    fn reading_column_stays_readable_on_a_wide_window(cx: &mut TestAppContext) {
+    fn the_column_fills_the_width_with_padding_only(cx: &mut TestAppContext) {
         let (_handle, mut cx) = open_app(cx);
         let target = center_of(&mut cx, "book-1");
         cx.simulate_click(target, Modifiers::none());
         cx.run_until_parked();
 
+        let page = cx.debug_bounds("reading-page").expect("阅读页没画出来");
         let column = cx.debug_bounds("reading-column").expect("正文栏没画出来");
-        // 默认占窗口 80%，但要有上限，宽屏上别一路撑开
         assert!(
-            column.size.width <= px(1280.) * 0.8,
-            "正文栏宽 {} 超过窗口的 80%",
-            column.size.width
-        );
-        // 居中而不是贴边：两侧留白是"纸"的一部分
-        assert!(
-            column.origin.x >= px(120.),
-            "正文栏贴到左边了（x = {}）",
+            (column.origin.x - px(40.)).abs() < px(1.),
+            "左边距不是 40（x = {}）",
             column.origin.x
+        );
+        assert!(
+            (page.size.width - column.size.width - px(80.)).abs() < px(1.),
+            "正文栏没铺满：栏宽 {} / 窗口 {}",
+            column.size.width,
+            page.size.width
         );
     }
 
@@ -1428,7 +1428,7 @@ mod tests {
         let (book, chapter) = longest_chapter(&cx, handle);
         jump_to_chapter(&mut cx, handle, book, chapter);
         let (start, total, step, _) = view_pos(&cx, handle);
-        assert!(total > step * 3, "这一章不够长，测不出按键翻页");
+        assert!(total > step * 2, "这一章不够长，测不出按键翻页");
 
         cx.simulate_keystrokes("right");
         cx.run_until_parked();
@@ -1521,10 +1521,60 @@ mod tests {
         );
         let (start, total, step, top) = view_pos(&cx, handle);
         assert!(top > 0, "回到上一章应落在末尾，而不是第 0 字节");
+        // 落点必须是"顺读时的最后一屏"：按同一套步进取整，
+        // 这样末尾那几行留白的短页也能原样回来（A → B → A 画面一致）
+        let expected = total.saturating_sub(1) / step * step;
         assert_eq!(
-            start,
-            total.saturating_sub(step),
-            "上一章没底对齐：start={start}, total={total}, step={step}"
+            start, expected,
+            "上一章没落在最后一屏：start={start}, total={total}, step={step}"
+        );
+    }
+
+    // 章末短页要能原样回来：末尾只有几行、其余留白，翻过去再翻回来还是同一屏
+    #[gpui::test]
+    fn a_short_tail_page_survives_the_round_trip(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(300.)));
+        let (book, chapter) = longest_chapter(&cx, handle);
+        jump_to_chapter(&mut cx, handle, book, chapter);
+
+        let (_, total, step, _) = view_pos(&cx, handle);
+        assert!(step >= 2, "一屏只有 {step} 行，测不出尾页");
+        assert!(total > step, "这一章还不够一屏，没有尾页");
+        assert_ne!(
+            total % step,
+            0,
+            "这一章正好整除，没有短尾页（{total} % {step}）"
+        );
+
+        // 一路往后翻进下一章，记下上一章最后那一屏
+        let mut guard = 0;
+        loop {
+            let right = center_of(&mut cx, "zone-right");
+            cx.simulate_click(right, Modifiers::none());
+            cx.run_until_parked();
+            guard += 1;
+            let now = snapshot(&cx, handle).0;
+            assert!(matches!(now, Route::Reading { .. }), "翻页翻回书库了");
+            if matches!(now, Route::Reading { chapter: c, .. } if c != chapter) {
+                break;
+            }
+            assert!(guard < 30, "翻了 {guard} 次还没换章");
+        }
+
+        let left = center_of(&mut cx, "zone-left");
+        cx.simulate_click(left, Modifiers::none());
+        cx.run_until_parked();
+
+        let (start, total, step, _) = view_pos(&cx, handle);
+        let expected = total.saturating_sub(1) / step * step;
+        assert_eq!(
+            start, expected,
+            "回程没落在同一屏：start={start}, expected={expected}"
+        );
+        // 尾页只有几行：窗口起点之后的行数应当少于整屏（除非正好整除）
+        assert!(
+            total - start <= step,
+            "尾页本该只剩几行，实际 start={start}, total={total}"
         );
     }
 

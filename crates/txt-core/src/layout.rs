@@ -107,22 +107,25 @@ pub enum Cross {
 }
 
 /// 按锚点字节定位窗口。用于"进章"与"改字号/改窗口大小后保位"
+///
+/// 不往回压：锚点在哪一行，窗口就从哪一行开始。往回压会让"末尾只有几行的短页"
+/// 变成一个塞满的页，来回翻章就再也回不到原来那一屏
 pub fn window_at(metrics: &ChapterMetrics, anchor: u32, row_count: usize) -> Window {
-    let row_count = row_count.max(1);
-    let start = metrics.row_of(anchor);
-    // 锚点在末尾附近时把窗口往回压，否则会露出一片空白
-    let max_start = metrics.len().saturating_sub(row_count);
     Window {
-        row_start: start.min(max_start),
-        row_count,
+        row_start: metrics.row_of(anchor),
+        row_count: row_count.max(1),
     }
 }
 
-/// 反向跨章：落在上一章的**最后一屏**，而不是开头
-pub fn bottom_aligned(metrics: &ChapterMetrics, row_count: usize) -> Window {
+/// 反向跨章：落在上一章"顺读时的那一屏"，而不是开头
+///
+/// 顺读的窗口是 0, R, 2R, ...，末尾那一屏可能只有几行、其余留白。
+/// 这里按同一套步进取最后一屏，`A → B → A` 才能回到完全一样的画面
+pub fn last_screen(metrics: &ChapterMetrics, row_count: usize) -> Window {
     let row_count = row_count.max(1);
+    let last_row = metrics.len().saturating_sub(1);
     Window {
-        row_start: metrics.len().saturating_sub(row_count),
+        row_start: (last_row / row_count) * row_count,
         row_count,
     }
 }
@@ -218,11 +221,11 @@ mod tests {
     }
 
     #[test]
-    fn window_at_pulls_back_near_the_end() {
-        // 锚点在第 5 行、窗口 3 行：往回压到第 3 行，否则底部会露出一片空白
+    fn window_at_never_pulls_back_from_the_anchor() {
+        // 锚点在第 5 行、窗口 3 行：就从第 5 行开始，末尾留白是正常的
         let m = metrics(&[0, 40, 80, 120, 160, 200]);
         let w = window_at(&m, 200, 3);
-        assert_eq!(w.row_start, 3);
+        assert_eq!(w.row_start, 5);
     }
 
     #[test]
@@ -273,10 +276,41 @@ mod tests {
 
     #[test]
     fn going_back_lands_on_the_last_screen_of_the_previous_chapter() {
+        // 100 行、一屏 18：顺读的最后一屏从第 90 行开始（末尾 10 行留白），
+        // 反向回来必须是同一屏，否则 A → B → A 就换了画面
         let m = metrics(&(0..100).map(|i| i * 40).collect::<Vec<_>>());
-        let w = bottom_aligned(&m, 18);
-        assert_eq!(w.row_start, 82);
-        assert_eq!(m.top_byte(w), 82 * 40);
+        let w = last_screen(&m, 18);
+        assert_eq!(w.row_start, 90);
+        assert_eq!(m.top_byte(w), 90 * 40);
+    }
+
+    #[test]
+    fn forward_and_backward_agree_on_the_short_tail_page() {
+        // 20 行、一屏 18：顺读是 0 → 18（尾页 2 行 + 留白）。反向回来要落在 18
+        let m = metrics(&(0..20).map(|i| i * 40).collect::<Vec<_>>());
+        let mut w = Window {
+            row_start: 0,
+            row_count: 18,
+        };
+        let (next, cross) = super::turn(w, true, m.len());
+        assert_eq!(next.row_start, 18);
+        assert_eq!(cross, Cross::Stay);
+        w = next;
+        let (_, cross) = super::turn(w, true, m.len());
+        assert_eq!(cross, Cross::NextChapter);
+
+        assert_eq!(last_screen(&m, 18), w);
+        // 从那一屏再往回，回到开头，窗口完全一致
+        let (back, cross) = super::turn(w, false, m.len());
+        assert_eq!(back.row_start, 0);
+        assert_eq!(cross, Cross::Stay);
+    }
+
+    #[test]
+    fn last_screen_of_a_short_chapter_is_the_first() {
+        // 只有 5 行，一屏 18 行：最后一屏就是第一屏
+        let m = metrics(&(0..5).map(|i| i * 40).collect::<Vec<_>>());
+        assert_eq!(last_screen(&m, 18).row_start, 0);
     }
 
     #[test]

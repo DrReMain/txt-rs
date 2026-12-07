@@ -1,6 +1,6 @@
 use gpui::{
     Context, EventEmitter, MouseButton, MouseDownEvent, Pixels, SharedString, TextRun, Window, div,
-    font, prelude::*, px,
+    font, prelude::*, px, relative,
 };
 use txt_core::layout::{self, ChapterMetrics, Cross, Window as Win};
 use txt_core::{BookId, Chapter};
@@ -10,16 +10,13 @@ use crate::chrome;
 use crate::theme::paper::{self, PaperKind};
 use crate::ui::grain::paper_grain;
 
-// 正文两侧的热区宽度。中间那句"点一下出工具条"留给剩下的全部
-const EDGE_ZONE: Pixels = px(72.);
+// 左右热区各占正文宽度的三成，中间留四成给"点一下出工具条"。
+// 用比例而不是定宽：窗口一宽，72px 的边缘区在屏幕上就只是细细一条，很难点到
+const EDGE_ZONE_RATIO: f32 = 0.3;
 
-// 栏宽占窗口宽度的比例。太宽一行字数过多，读起来眼睛要来回扫
-const COLUMN_RATIO: f32 = 0.8;
-const COLUMN_MAX: f32 = 780.;
-const COLUMN_MIN: f32 = 360.;
-
-const PAD_X: f32 = 32.;
-const PAD_Y: f32 = 40.;
+const PAD_X: f32 = 40.;
+// 上下留白要比胶囊高一点：胶囊浮在这段留白里，不压正文
+const PAD_Y: f32 = 56.;
 
 // 行高倍数、段距固定，字号可调。行高取整在 `TypeStyle::line_px` 里做
 const LINE_HEIGHT: f32 = 1.9;
@@ -235,13 +232,11 @@ impl ReadingView {
     fn ensure_layout(&mut self, window: &mut Window) {
         let viewport_size = window.viewport_size();
         let window_w = f32::from(viewport_size.width);
-        let column_w = (window_w * COLUMN_RATIO)
-            .clamp(COLUMN_MIN, COLUMN_MAX)
-            .min(window_w)
-            .min(window_w - 2. * PAD_X);
-        let text_w = column_w - 2. * PAD_X;
+        // 正文占满宽度，只留内边距：不为不同窗口尺寸做栏宽适配
+        let column_w = (window_w - 2. * PAD_X).max(1.);
+        let text_w = (column_w - 2. * PAD_X).max(1.);
         let body_h = f32::from(viewport_size.height) - chrome::TITLEBAR_H - 2. * PAD_Y;
-        if text_w <= 0. || body_h <= 0. {
+        if body_h <= 0. {
             return;
         }
         let line_px = (self.font_size * LINE_HEIGHT).round();
@@ -261,11 +256,12 @@ impl ReadingView {
 
         match self.pending.take() {
             Some(OpenAt::Bottom) => {
-                // 底对齐要知道这一章到底有多少行，只能量完
+                // 反向跨章要知道这一章到底有多少行，只能量完，
+                // 然后落到"顺读时的那一屏"——这样 A → B → A 画面完全一致
                 self.metrics = ChapterMetrics::new();
                 self.measured = 0;
                 self.ensure_measured(window, usize::MAX);
-                self.window = layout::bottom_aligned(&self.metrics, rows);
+                self.window = layout::last_screen(&self.metrics, rows);
             }
             Some(OpenAt::Top) => {
                 // 锚点（改字号）或第 0 字节（进章）
@@ -488,7 +484,7 @@ impl Render for ReadingView {
                 .absolute()
                 .top_0()
                 .h_full()
-                .w(EDGE_ZONE);
+                .w(relative(EDGE_ZONE_RATIO));
             let el = if left { el.left_0() } else { el.right_0() };
             el.on_mouse_down(
                 MouseButton::Left,
