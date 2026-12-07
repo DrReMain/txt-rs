@@ -22,6 +22,8 @@ opt-level = 3
 # postcard = { version = "1", features = ["alloc"] }
 image = { version = "0.25", default-features = false }
 
+txt-core = { path = "crates/txt-core" }
+
 gpui = { git = "https://github.com/zed-industries/zed" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = [
     "font-kit",

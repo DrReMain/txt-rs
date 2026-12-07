@@ -8,10 +8,12 @@ mod route;
 mod theme;
 mod ui;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, DismissEvent, Entity, Focusable, Subscription, Window, div, prelude::*};
 use gpui_platform::application;
+use txt_core::{LibraryStore, mock::MockLibrary};
 
 use assets::{Assets, FONT_FAMILY};
 use feature::directory::{DirectoryEvent, DirectoryView};
@@ -26,6 +28,8 @@ use ui::overlay::{OverlaySlot, OverlayView};
 pub struct Root {
     route: Route,
     history: Vec<Route>,
+    // 数据源是唯一入口：换 mock 换真实解析器都不动视图
+    store: Arc<dyn LibraryStore>,
     shelf: Entity<ShelfView>,
     reading: Entity<ReadingView>,
     // 纸张只作用于阅读页，但归 Root 记住：翻章、回书库再进来都该是同一张纸
@@ -40,7 +44,10 @@ pub struct Root {
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let shelf = cx.new(ShelfView::new);
+        let store: Arc<dyn LibraryStore> = Arc::new(MockLibrary::new());
+
+        let shelf_store = store.clone();
+        let shelf = cx.new(|cx| ShelfView::new(shelf_store.as_ref(), cx));
         let reading = cx.new(ReadingView::new);
 
         // 订阅要持有，否则 new 结束就静默失效。用 subscribe_in 是为了回调里能拿到 window
@@ -52,8 +59,8 @@ impl Root {
                 let ShelfEvent::Open(book) = event;
                 this.navigate(
                     Route::Reading {
-                        book: *book,
-                        chapter: 0,
+                        book: book.clone(),
+                        chapter: 1,
                     },
                     cx,
                 );
@@ -72,6 +79,7 @@ impl Root {
         Self {
             route: Route::Shelf,
             history: vec![Route::Shelf],
+            store,
             shelf,
             reading,
             paper: paper::default_kind(),
@@ -98,9 +106,27 @@ impl Root {
     // 把路由参数喂给子 view。反过来的顺序会有一帧"路由已是阅读页、子 view 还没有书"
     fn apply_route_params(&mut self, route: &Route, cx: &mut Context<Self>) {
         if let Route::Reading { book, chapter } = route {
-            let (book, chapter, paper) = (*book, *chapter, self.paper);
+            let (book, number, paper) = (book.clone(), *chapter, self.paper);
+
+            // 正文在这里向数据源要：view 只画别人给它的东西
+            let Some(entry) = self.store.chapter(book.clone(), number) else {
+                eprintln!("[root] 取不到第 {number} 章");
+                return;
+            };
+            let Some(text) = self.store.text(book.clone()) else {
+                return;
+            };
+
+            let body = &text[entry.body.start as usize..entry.body.end as usize];
+            let paragraphs: Vec<String> = body
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+
             self.reading.update(cx, |view, cx| {
-                view.open(book, chapter, cx);
+                view.open(book, entry, paragraphs, cx);
                 view.set_paper(paper, cx);
             });
         }
@@ -247,18 +273,21 @@ impl Root {
     }
 
     fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Route::Reading { chapter, .. } = &self.route else {
+        let Route::Reading { book, chapter } = &self.route else {
             return;
         };
-        let chapter = *chapter;
+        let (book, chapter) = (book.clone(), *chapter);
         if self.directory.is_open() {
             return;
         }
 
+        // 目录内容从数据源要：书有几百章时，浮层不该自己编一份
+        let toc = self.store.toc(book.clone()).unwrap_or_default();
+
         // 胶囊让位：选章节时不该再叠一个工具条
         self.close_reader_bar(cx);
 
-        let view = cx.new(|cx| DirectoryView::new(chapter, cx));
+        let view = cx.new(|cx| DirectoryView::new(chapter, toc, cx));
         let subs = vec![
             cx.subscribe_in(&view, window, |this, _view, _: &DismissEvent, _w, cx| {
                 this.close_directory(cx)
@@ -298,11 +327,11 @@ impl Root {
         });
     }
 
-    fn jump_to(&mut self, chapter: usize, cx: &mut Context<Self>) {
+    fn jump_to(&mut self, chapter: u32, cx: &mut Context<Self>) {
         let Route::Reading { book, .. } = &self.route else {
             return;
         };
-        let book = *book;
+        let book = book.clone();
 
         self.close_directory(cx);
         self.replace(Route::Reading { book, chapter }, cx);
@@ -376,7 +405,12 @@ impl Render for Root {
         };
 
         let mut content = div()
+            // 浮层都靠 absolute + size_full 挂在 content 上：content 的高度必须是"确定值"，
+            // 否则在真实窗口里浮层会被算成 0 尺寸、整层不绘制（测试环境仍能报出 bounds，很难发现）。
+            // flex_1 只给了"能长"，min_h(0) 才让它的高度成为定值
+            .relative()
             .flex_1()
+            .min_h(gpui::px(0.))
             .w_full()
             .flex()
             .flex_col()
@@ -530,14 +564,11 @@ mod tests {
         assert!(cx.debug_bounds("directory-scrim").is_none());
 
         let (route, book, rev, seen) = snapshot(&cx, handle);
-        assert_eq!(
-            route,
-            Route::Reading {
-                book: BookId(1),
-                chapter: 0
-            }
+        assert!(
+            matches!(route, Route::Reading { chapter: 1, .. }),
+            "点第一本书应进第 1 章，实际 {route:?}"
         );
-        assert_eq!(book, Some(BookId(1)), "路由变了，但子 view 没拿到参数");
+        assert!(book.is_some(), "路由变了，但子 view 没拿到参数");
         assert_eq!((rev, seen), (1, 1), "状态变了，但这一版没被画出来");
     }
 
@@ -639,15 +670,11 @@ mod tests {
             "选完章该关掉目录"
         );
         let (route, book, rev, seen) = snapshot(&cx, handle);
-        assert_eq!(
-            route,
-            Route::Reading {
-                book: BookId(1),
-                chapter: 2
-            },
-            "跳章后路由没变"
+        assert!(
+            matches!(route, Route::Reading { chapter: 2, .. }),
+            "跳章后路由没变：{route:?}"
         );
-        assert_eq!(book, Some(BookId(1)), "跳章后子 view 应拿到书");
+        assert!(book.is_some(), "跳章后子 view 应拿到书");
         assert_eq!((rev, seen), (2, 2), "跳章这一版没被画出来");
         assert_eq!(history_len(&cx, handle), 2, "跳章不该往历史里压新的一项");
 
@@ -680,12 +707,9 @@ mod tests {
             cx.debug_bounds("reading-page").is_some(),
             "关掉目录后应仍在阅读页"
         );
-        assert_eq!(
-            snapshot(&cx, handle).0,
-            Route::Reading {
-                book: BookId(1),
-                chapter: 0
-            }
+        assert!(
+            matches!(snapshot(&cx, handle).0, Route::Reading { chapter: 1, .. }),
+            "关掉目录后应仍在第 1 章"
         );
     }
 
@@ -874,5 +898,123 @@ mod tests {
             "动画时长到了，浮层应该被移除"
         );
         assert!(cx.debug_bounds("reading-page").is_some(), "应仍在阅读页");
+    }
+
+    // (书, 章号, 段数)：验证"数据真的进了视图"，而不只是路由变了
+    fn reading_state(
+        cx: &VisualTestContext,
+        handle: WindowHandle<Root>,
+    ) -> (Option<BookId>, u32, usize) {
+        cx.read(|app| {
+            let view = handle.read(app).expect("root is gone").reading.read(app);
+            (view.book(), view.chapter(), view.paragraph_count())
+        })
+    }
+
+    fn toc_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+        cx.read(|app| {
+            let root = handle.read(app).expect("root is gone");
+            let Route::Reading { book, .. } = &root.route else {
+                panic!("不在阅读页");
+            };
+            root.store.toc(book.clone()).map_or(0, |toc| toc.len())
+        })
+    }
+
+    fn opening_directory_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+        cx.read(|app| {
+            let root = handle.read(app).expect("root is gone");
+            root.directory
+                .entity()
+                .expect("目录没打开")
+                .read(app)
+                .entry_count()
+        })
+    }
+
+    // 书库列的是数据源里的书，不是写死的三本
+    #[gpui::test]
+    fn shelf_lists_every_book_from_the_store(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+
+        let expected = cx.read(|app| handle.read(app).expect("root is gone").store.books().len());
+        assert_eq!(
+            cx.read(|app| handle
+                .read(app)
+                .expect("root is gone")
+                .shelf
+                .read(app)
+                .book_count()),
+            expected,
+            "书库条数和数据源对不上"
+        );
+        assert!(cx.debug_bounds("book-1").is_some(), "第一张卡没画出来");
+        assert!(cx.debug_bounds("book-4").is_some(), "第四张卡没画出来");
+    }
+
+    // 进阅读页那一刻，正文就该是第 1 章的真文本
+    #[gpui::test]
+    fn reading_page_carries_the_first_chapter_text(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+        let target = center_of(&mut cx, "book-1");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        let (book, chapter, paragraphs) = reading_state(&cx, handle);
+        assert!(book.is_some(), "阅读页没拿到书");
+        assert_eq!(chapter, 1, "新开的书应停在第 1 章");
+        assert!(paragraphs >= 3, "正文没铺进来，只有 {paragraphs} 段");
+        assert!(
+            cx.debug_bounds("reading-column").is_some(),
+            "正文栏没画出来"
+        );
+    }
+
+    // 目录条数必须等于这本书的 toc，多一条就是还在用占位
+    #[gpui::test]
+    fn directory_lists_the_real_toc(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+        open_reading_and_directory(&mut cx);
+
+        assert_eq!(
+            opening_directory_len(&cx, handle),
+            toc_len(&cx, handle),
+            "目录条数和 toc 对不上"
+        );
+        assert!(cx.debug_bounds("chapter-1").is_some(), "第 1 章不在目录里");
+    }
+
+    // 跳章换的是正文：章号变、段数变、栏还在
+    #[gpui::test]
+    fn jumping_a_chapter_swaps_the_text(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+        open_reading_and_directory(&mut cx);
+
+        let before = reading_state(&cx, handle).2;
+
+        let target = center_of(&mut cx, "chapter-3");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        let (_, chapter, after) = reading_state(&cx, handle);
+        assert_eq!(chapter, 3);
+        assert_ne!(after, before, "跳了章但正文没换");
+        assert!(cx.debug_bounds("reading-column").is_some(), "正文栏丢了");
+    }
+
+    // 正文栏要收在可读宽度里，不能跟着窗口铺满
+    #[gpui::test]
+    fn reading_column_stays_readable_on_a_wide_window(cx: &mut TestAppContext) {
+        let (_handle, mut cx) = open_app(cx);
+        let target = center_of(&mut cx, "book-1");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        let column = cx.debug_bounds("reading-column").expect("正文栏没画出来");
+        assert!(
+            column.size.width <= px(700.),
+            "正文栏宽 {} 铺得太开",
+            column.size.width
+        );
     }
 }

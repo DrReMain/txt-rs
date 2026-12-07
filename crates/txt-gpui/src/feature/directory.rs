@@ -15,12 +15,13 @@ const OPEN_MS: u64 = 260;
 
 // 浮层只表达"用户想去哪一章"，导航仍然交给持有它的 Root
 pub enum DirectoryEvent {
-    Jump(usize),
+    Jump(u32),
 }
 
 pub struct DirectoryView {
-    chapter: usize,
-    chapters: Vec<String>,
+    chapter: u32,
+    // 目录从数据层拿，浮层自己不编造章节
+    toc: Vec<(u32, Option<String>)>,
     focus: FocusHandle,
     closing: bool,
 }
@@ -37,13 +38,18 @@ impl Focusable for DirectoryView {
 }
 
 impl DirectoryView {
-    pub fn new(chapter: usize, cx: &mut Context<Self>) -> Self {
+    pub fn new(chapter: u32, toc: Vec<(u32, Option<String>)>, cx: &mut Context<Self>) -> Self {
         Self {
             chapter,
-            chapters: placeholder_chapters(),
+            toc,
             focus: cx.focus_handle(),
             closing: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn entry_count(&self) -> usize {
+        self.toc.len()
     }
 
     // 进场与退场共用一套插值：进场 0→1，退场 1→0
@@ -75,22 +81,6 @@ impl OverlayView for DirectoryView {
     fn is_closing(&self) -> bool {
         self.closing
     }
-}
-
-// L09 之前用序号 + 占位标题：条数造得多、其中一条造得长，用来验证滚动与省略号
-fn placeholder_chapters() -> Vec<String> {
-    (0..24)
-        .map(|index| {
-            if index == 3 {
-                format!(
-                    "第 {} 章 一个长到必须截断的占位章节标题，用来检查省略号是否生效",
-                    index + 1
-                )
-            } else {
-                format!("第 {} 章", index + 1)
-            }
-        })
-        .collect()
 }
 
 impl Render for DirectoryView {
@@ -183,11 +173,15 @@ impl Render for DirectoryView {
                             // flex 子项默认 min-height:auto，不压到 0 就滚不起来
                             .min_h(px(0.))
                             .overflow_y_scroll()
-                            .children(self.chapters.iter().enumerate().map(|(index, title)| {
-                                let is_current = index == self.chapter;
+                            .children(self.toc.iter().map(|(number, title)| {
+                                let number = *number;
+                                let is_current = number == self.chapter;
+                                // 没有标题的章（前言、分章失败）回落成章号，保证每条都可读
+                                let label =
+                                    title.clone().unwrap_or_else(|| format!("第 {number} 章"));
                                 div()
-                                    .id(gpui::ElementId::Name(format!("chapter-{index}").into()))
-                                    .debug_selector(move || format!("chapter-{index}"))
+                                    .id(gpui::ElementId::Name(format!("chapter-{number}").into()))
+                                    .debug_selector(move || format!("chapter-{number}"))
                                     .w_full()
                                     .min_w(px(0.))
                                     .cursor_pointer()
@@ -205,10 +199,10 @@ impl Render for DirectoryView {
                                         el.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                                     })
                                     .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                        cx.emit(DirectoryEvent::Jump(index));
+                                        cx.emit(DirectoryEvent::Jump(number));
                                     }))
                                     // 标题超长时省略，别把面板撑宽
-                                    .child(div().truncate().child(title.clone()))
+                                    .child(div().truncate().child(label))
                             })),
                     )
                     .with_animation(anim_id, anim, move |el, delta| {
