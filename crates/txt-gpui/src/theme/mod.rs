@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use gpui::{Hsla, rgba};
 
+pub mod paper;
 pub mod tokens;
 
 use tokens as t;

@@ -15,19 +15,23 @@ use gpui_platform::application;
 
 use assets::{Assets, FONT_FAMILY};
 use feature::directory::{DirectoryEvent, DirectoryView};
+use feature::paper_picker::{PaperEvent, PaperPicker};
 use feature::reader_bar::{ReaderBar, ReaderBarEvent};
 use feature::reading::{ReadingEvent, ReadingView};
 use feature::shelf::{ShelfEvent, ShelfView};
 use route::Route;
+use theme::paper::{self, PaperKind};
 use ui::overlay::{OverlaySlot, OverlayView};
 
-// 壳：只持有状态、编排导航与浮层，具体长相都在 feature 里
 pub struct Root {
     route: Route,
     history: Vec<Route>,
     shelf: Entity<ShelfView>,
     reading: Entity<ReadingView>,
+    // 纸张只作用于阅读页，但归 Root 记住：翻章、回书库再进来都该是同一张纸
+    paper: PaperKind,
     directory: OverlaySlot<DirectoryView>,
+    paper_picker: OverlaySlot<PaperPicker>,
     reader_bar: OverlaySlot<ReaderBar>,
     rev: u64,
     seen_rev: u64,
@@ -70,7 +74,9 @@ impl Root {
             history: vec![Route::Shelf],
             shelf,
             reading,
+            paper: paper::default_kind(),
             directory: OverlaySlot::default(),
+            paper_picker: OverlaySlot::default(),
             reader_bar: OverlaySlot::default(),
             rev: 0,
             seen_rev: 0,
@@ -92,8 +98,11 @@ impl Root {
     // 把路由参数喂给子 view。反过来的顺序会有一帧"路由已是阅读页、子 view 还没有书"
     fn apply_route_params(&mut self, route: &Route, cx: &mut Context<Self>) {
         if let Route::Reading { book, chapter } = route {
-            self.reading
-                .update(cx, |view, cx| view.open(*book, *chapter, cx));
+            let (book, chapter, paper) = (*book, *chapter, self.paper);
+            self.reading.update(cx, |view, cx| {
+                view.open(book, chapter, cx);
+                view.set_paper(paper, cx);
+            });
         }
     }
 
@@ -150,8 +159,10 @@ impl Root {
 // 浮层的开关与退场。两个浮层共用一套流程，差别只有各自的槽位与 CLOSE_MS
 impl Root {
     fn dismiss_overlays_now(&mut self, cx: &mut Context<Self>) {
-        let had = self.directory.is_open() || self.reader_bar.is_open();
+        let had =
+            self.directory.is_open() || self.paper_picker.is_open() || self.reader_bar.is_open();
         self.directory.clear();
+        self.paper_picker.clear();
         self.reader_bar.clear();
         if had {
             cx.notify();
@@ -201,7 +212,7 @@ impl Root {
                         this.back(cx);
                     }
                     ReaderBarEvent::Directory => this.open_directory(window, cx),
-                    ReaderBarEvent::Paper => eprintln!("[reader-bar] 纸张设置（待实现）"),
+                    ReaderBarEvent::Paper => this.open_paper_picker(window, cx),
                     ReaderBarEvent::Search => eprintln!("[reader-bar] 搜索（待实现）"),
                 },
             ),
@@ -296,6 +307,59 @@ impl Root {
         self.close_directory(cx);
         self.replace(Route::Reading { book, chapter }, cx);
     }
+
+    fn open_paper_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paper_picker.is_open() || !matches!(&self.route, Route::Reading { .. }) {
+            return;
+        }
+
+        // 胶囊让位：选纸时不该同时压着工具条
+        self.close_reader_bar(cx);
+
+        let view = cx.new(|cx| PaperPicker::new(self.paper, cx));
+        let subs = vec![
+            cx.subscribe_in(&view, window, |this, _view, _: &DismissEvent, _w, cx| {
+                this.close_paper_picker(cx)
+            }),
+            cx.subscribe_in(&view, window, |this, _view, event: &PaperEvent, _w, cx| {
+                let PaperEvent::Pick(kind) = event;
+                this.pick_paper(*kind, cx);
+            }),
+        ];
+
+        self.paper_picker.put(view.clone(), subs);
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_paper_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.paper_picker.entity().cloned() else {
+            return;
+        };
+        if view.read(cx).is_closing() {
+            return;
+        }
+        if cx.reduce_motion() {
+            self.paper_picker.clear();
+            cx.notify();
+            return;
+        }
+
+        Self::play_dismiss(view, cx, |root, cx| {
+            if root.paper_picker.finish(cx) {
+                cx.notify();
+            }
+        });
+    }
+
+    // 换纸：Root 记一份给下次进阅读页用，ReadingView 自己立刻重绘
+    fn pick_paper(&mut self, kind: PaperKind, cx: &mut Context<Self>) {
+        if self.paper != kind {
+            self.mutate(cx, |root| root.paper = kind);
+            self.reading.update(cx, |view, cx| view.set_paper(kind, cx));
+        }
+        self.close_paper_picker(cx);
+    }
 }
 
 impl Render for Root {
@@ -321,9 +385,12 @@ impl Render for Root {
             .text_color(theme.text)
             .child(body);
 
-        // 层序按绘制顺序：抽屉在下，胶囊在上
+        // 层序按绘制顺序：抽屉在最下，纸样居中，胶囊在最上
         if let Some(directory) = self.directory.entity() {
             content = content.child(directory.clone());
+        }
+        if let Some(picker) = self.paper_picker.entity() {
+            content = content.child(picker.clone());
         }
         if let Some(bar) = self.reader_bar.entity() {
             content = content.child(bar.clone());
@@ -408,6 +475,17 @@ mod tests {
 
     fn history_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
         cx.read(|app| handle.read(app).expect("root is gone").history.len())
+    }
+
+    fn paper_of(cx: &VisualTestContext, handle: WindowHandle<Root>) -> PaperKind {
+        cx.read(|app| {
+            handle
+                .read(app)
+                .expect("root is gone")
+                .reading
+                .read(app)
+                .paper()
+        })
     }
 
     // 关掉动效再开窗：headless 里推不动动画帧，布局会停在起始位置，点不到目标
@@ -648,6 +726,114 @@ mod tests {
         assert!(
             cx.debug_bounds("reading-page").is_some(),
             "关掉目录后应仍在阅读页"
+        );
+    }
+
+    // 胶囊里的"纸张"打开纸样面板，并把胶囊让开
+    #[gpui::test]
+    fn bar_paper_opens_the_picker(cx: &mut TestAppContext) {
+        let (_handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
+
+        let target = center_of(&mut cx, "reader-paper");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("paper-picker").is_some(),
+            "点纸张没开纸样面板"
+        );
+        assert!(
+            cx.debug_bounds("reader-bar").is_none(),
+            "开纸样面板时胶囊该让位"
+        );
+        // 三张纸都得在，缺一张就说明预设列表和画面脱钩了
+        for code in ["graphite", "sepia", "rice"] {
+            let id = match code {
+                "graphite" => "paper-graphite",
+                "sepia" => "paper-sepia",
+                _ => "paper-rice",
+            };
+            assert!(cx.debug_bounds(id).is_some(), "{} 的纸样没画出来", code);
+        }
+    }
+
+    // 选中一张纸：面板收起，阅读页换成那张纸，纸纹层重新铺
+    #[gpui::test]
+    fn picking_a_paper_repaints_the_page(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
+        let target = center_of(&mut cx, "reader-paper");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(paper_of(&cx, handle), PaperKind::Graphite, "默认该是石墨");
+
+        let target = center_of(&mut cx, "paper-rice");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(paper_of(&cx, handle), PaperKind::Rice, "选了宣纸没生效");
+        assert!(
+            cx.debug_bounds("paper-picker").is_none(),
+            "选完纸面板该收起"
+        );
+        assert!(cx.debug_bounds("paper-grain").is_some(), "纸纹层没画出来");
+        assert!(
+            cx.debug_bounds("reading-page").is_some(),
+            "换纸不该离开阅读页"
+        );
+    }
+
+    // 换纸不属于路由：跳章之后还是同一张纸
+    #[gpui::test]
+    fn paper_survives_chapter_jumps(cx: &mut TestAppContext) {
+        let (handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
+        let target = center_of(&mut cx, "reader-paper");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let target = center_of(&mut cx, "paper-sepia");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(paper_of(&cx, handle), PaperKind::Sepia);
+
+        // 选完纸胶囊与面板都收了，重新叫出胶囊再开目录
+        let target = center_of(&mut cx, "zone-center");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        let target = center_of(&mut cx, "reader-directory");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        let target = center_of(&mut cx, "chapter-2");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(
+            paper_of(&cx, handle),
+            PaperKind::Sepia,
+            "跳章把纸重置了，说明纸被当成路由参数"
+        );
+    }
+
+    // 点纸样面板外面能收起
+    #[gpui::test]
+    fn clicking_outside_the_picker_dismisses_it(cx: &mut TestAppContext) {
+        let (_handle, mut cx) = open_app(cx);
+        open_reading_and_bar(&mut cx);
+        let target = center_of(&mut cx, "reader-paper");
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("paper-picker").is_some());
+
+        let clear = center_of(&mut cx, "paper-picker-clear");
+        cx.simulate_click(clear, Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("paper-picker").is_none(),
+            "点空白处没收起纸样面板"
         );
     }
 

@@ -4,7 +4,8 @@ use gpui::{
 
 use crate::assets::FONT_FAMILY;
 use crate::route::BookId;
-use crate::theme::{self, tokens};
+use crate::theme::paper::{self, PaperKind};
+use crate::ui::grain::paper_grain;
 
 // 正文两侧的热区宽度。中间那句"点一下出工具条"留给剩下的全部
 const EDGE_ZONE: Pixels = px(72.);
@@ -22,6 +23,8 @@ pub enum ReadingEvent {
 pub struct ReadingView {
     book: Option<BookId>,
     chapter: usize,
+    // 纸是阅读页自己的样式，不是应用主题
+    paper: PaperKind,
 }
 
 impl EventEmitter<ReadingEvent> for ReadingView {}
@@ -31,6 +34,7 @@ impl ReadingView {
         Self {
             book: None,
             chapter: 0,
+            paper: paper::default_kind(),
         }
     }
 
@@ -44,6 +48,21 @@ impl ReadingView {
         cx.notify();
     }
 
+    // 换纸只换底色与墨色，不计入路由：翻到别的章也该保持同一张纸
+    pub fn set_paper(&mut self, kind: PaperKind, cx: &mut Context<Self>) {
+        if self.paper == kind {
+            return;
+        }
+        self.paper = kind;
+        cx.notify();
+    }
+
+    // 只给测试读：界面用不到，但"换纸真的生效"只能这么断言
+    #[cfg(test)]
+    pub fn paper(&self) -> PaperKind {
+        self.paper
+    }
+
     pub fn book(&self) -> Option<BookId> {
         self.book
     }
@@ -55,7 +74,7 @@ impl ReadingView {
 
 impl Render for ReadingView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme::shell();
+        let sheet = paper::get(self.paper);
 
         let body = div()
             .size_full()
@@ -63,23 +82,24 @@ impl Render for ReadingView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(tokens::S6))
+            .gap(px(crate::theme::tokens::S6))
             .child(match self.book() {
                 Some(_) => div()
                     .text_3xl()
+                    .text_color(sheet.ink)
                     .child(format!("第 {} 章", self.chapter() + 1))
                     .into_any_element(),
                 // 正常流程走不到这里：reading 只在 Route::Reading 下被渲染
                 None => div()
                     .text_3xl()
-                    .text_color(theme.text_muted)
+                    .text_color(sheet.ink_muted)
                     .child("未选择书籍")
                     .into_any_element(),
             })
             .child(
                 div()
                     .text_sm()
-                    .text_color(theme.text_muted)
+                    .text_color(sheet.ink_muted)
                     .child("L08 接入排版后，这里就是正文"),
             );
 
@@ -102,7 +122,11 @@ impl Render for ReadingView {
             .relative()
             .size_full()
             .debug_selector(|| "reading-page".into())
+            .bg(sheet.bg)
+            .text_color(sheet.ink)
             .font_family(FONT_FAMILY)
+            // 纸纹画在纸色之上、正文之下：先给纸，再往上写字
+            .child(paper_grain(self.paper))
             .child(body)
             .child(
                 div()

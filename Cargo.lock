@@ -5077,6 +5077,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "image",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm_thread",
