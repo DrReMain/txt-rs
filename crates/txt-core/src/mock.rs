@@ -34,6 +34,11 @@ impl MockLibrary {
         }
     }
 
+    // 只有空书库：导入场景要能从一个干净的书架开始
+    pub fn empty() -> Self {
+        Self { books: Vec::new() }
+    }
+
     fn find(&self, id: &BookId) -> Option<&Book> {
         self.books.iter().find(|book| book.id() == *id)
     }
@@ -73,6 +78,20 @@ impl LibraryStore for MockLibrary {
 
     fn text(&self, book: &BookId) -> Option<Arc<str>> {
         Some(self.find(book)?.text().clone())
+    }
+
+    // 内存书库收新书：内容相同就是同一本书，不重复收
+    fn insert(&mut self, book: Book) -> Option<BookEntry> {
+        let entry = BookEntry {
+            id: book.id(),
+            title: book.title().to_owned(),
+            chapters: book.chapter_count(),
+            bytes: book.bytes(),
+        };
+        if self.find(&entry.id).is_none() {
+            self.books.push(book);
+        }
+        Some(entry)
     }
 }
 
@@ -170,5 +189,44 @@ mod tests {
 
         let first = library.list()[0].id.clone();
         assert!(library.chapter(&first, 999).is_none());
+    }
+
+    // 导入：收下的书要立刻能列出、能取章、能读正文
+    #[test]
+    fn inserted_book_shows_up_in_the_catalogue() {
+        let mut library = MockLibrary::empty();
+        assert!(library.list().is_empty(), "空书库过滤应该干净");
+
+        let entry = library
+            .insert(Book::new(
+                "导入的书",
+                "第一章 甲\n正文一\n第二章 乙\n正文二\n",
+            ))
+            .expect("内存书库必须收得下新书");
+
+        assert_eq!(entry.title, "导入的书");
+        assert_eq!(entry.chapters, 2);
+        assert_eq!(library.list(), vec![entry.clone()]);
+        assert_eq!(library.toc(&entry.id).len(), 2);
+        let chapter = library.chapter(&entry.id, 1).expect("第一章必须在");
+        let text = library.text(&entry.id).expect("全文必须在");
+        assert_eq!(
+            text[chapter.body.start as usize..chapter.body.end as usize].trim(),
+            "正文一",
+            "导入之后正文要能取到"
+        );
+    }
+
+    // 同一份内容导两次，不该在书架上出现两本一模一样的书
+    #[test]
+    fn inserting_the_same_content_twice_keeps_one_book() {
+        let mut library = MockLibrary::empty();
+        let text = "第一章 甲\n正文\n";
+
+        let first = library.insert(Book::new("甲", text)).unwrap();
+        let second = library.insert(Book::new("甲（副本）", text)).unwrap();
+
+        assert_eq!(first.id, second.id, "id 只看内容");
+        assert_eq!(library.list().len(), 1, "重复导入不该多出一本书");
     }
 }

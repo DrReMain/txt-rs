@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::book::{BookId, Chapter};
+use crate::book::{Book, BookId, Chapter};
 
 // 书库里一本书的账目：不读正文就能画出的那部分
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,5 +36,12 @@ pub trait LibraryStore {
     // 一本书的账目，找不到就没有。默认实现省得每个调用点都自己找
     fn entry(&self, book: &BookId) -> Option<BookEntry> {
         self.list().into_iter().find(|entry| &entry.id == book)
+    }
+
+    // 收一本新书。返回落库后的账目；`None` 表示这个数据源只读，不收新书
+    // （默认给 `None`，是为了让"只读的假数据源"不必实现它）。
+    // 同一本书（内容相同 → 同一个 id）重复导入时，实现应当返回已有账目而不是收第二份
+    fn insert(&mut self, _book: Book) -> Option<BookEntry> {
+        None
     }
 }

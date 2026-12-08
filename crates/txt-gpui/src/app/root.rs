@@ -1,7 +1,9 @@
-use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{App, Context, DismissEvent, KeyDownEvent, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, DismissEvent, KeyDownEvent, PathPromptOptions, Subscription, Window, div,
+    prelude::*, px,
+};
 use txt_core::{Cross, LibraryStore, mock::MockLibrary};
 
 use crate::assets::FONT_FAMILY;
@@ -11,10 +13,12 @@ use crate::feature::font_size_picker::{FontSizeEvent, FontSizePicker};
 use crate::feature::paper_picker::{PaperEvent, PaperPicker};
 use crate::feature::reader_bar::{ReaderBar, ReaderBarEvent};
 use crate::feature::reading::{OpenAt, ReadingEvent, ReadingView};
-use crate::feature::shelf::{ShelfEvent, ShelfView};
+use crate::feature::shelf::{Notice, ShelfEvent, ShelfView};
 use crate::theme::{self, paper::PaperKind};
 use crate::ui::overlay::{OverlayView, Slot};
 use gpui::Focusable;
+
+use super::import::{self, ImportError, Imported};
 
 use super::keys::{self, Turn};
 use super::router::{Route, Router};
@@ -82,7 +86,7 @@ pub struct Root {
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store: Arc<dyn LibraryStore> = Arc::new(MockLibrary::new());
+        let store: Box<dyn LibraryStore> = Box::new(MockLibrary::new());
         let library = Library::new(store);
         let session = Session::new();
 
@@ -98,6 +102,8 @@ impl Root {
             window,
             |this, _view, event: &ShelfEvent, window, cx| match event {
                 ShelfEvent::Open(book) => {
+                    // 进书就说明回执已经看过：别让它留在顶栏里过期
+                    this.shelf.update(cx, |view, cx| view.clear_notice(cx));
                     this.navigate(
                         Route::Reading {
                             book: book.clone(),
@@ -109,8 +115,8 @@ impl Root {
                     // 子浮层自己拿焦点时，事件仍会冒泡到 Root
                     window.focus(&this.focus, cx);
                 }
-                // 导入还没实现：真正的入口在数据层，界面只负责发个意图
-                ShelfEvent::Import => eprintln!("[shelf] 导入（待实现）"),
+                // 导入：界面向数据层要一本新书，平台差异（选文件）收在这一处
+                ShelfEvent::Import => this.begin_import(window, cx),
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -189,6 +195,77 @@ impl Root {
     fn refresh_shelf(&mut self, cx: &mut Context<Self>) {
         let books = self.library.shelf_books(&self.session);
         self.shelf.update(cx, |view, cx| view.set_books(books, cx));
+    }
+
+    // 导入入口：先弹平台的文件选择器，选完在后台读盘解码，最后回主线程收书。
+    // 平台差异（桌面弹框 / web 不支持）只有这一处，视图只管发一个 `Import` 意图
+    fn begin_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择 txt".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            // 用户按取消也是 `Ok(Ok(None))`，不是错误
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            // 读盘、探测编码、切章都甩到后台：一本几 MB 的 txt 在主线程解会明显掉帧
+            let (loaded, failed) = cx
+                .background_executor()
+                .spawn(async move { import::read_many(paths) })
+                .await;
+            this.update(cx, |root, cx| root.finish_import(loaded, failed, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    // 收书：能收的进书库，收不了的合成一句话回执。一次导入只刷新一次书库
+    fn finish_import(
+        &mut self,
+        loaded: Vec<Imported>,
+        failed: Vec<ImportError>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut added = 0usize;
+        let mut encodings: Vec<&'static str> = Vec::new();
+        for imported in loaded {
+            if self.library.import(imported.book).is_some() {
+                added += 1;
+                let label = imported.encoding.label();
+                if !encodings.contains(&label) {
+                    encodings.push(label);
+                }
+            }
+        }
+        if added > 0 {
+            self.refresh_shelf(cx);
+        }
+
+        let notice = match (added, failed.first()) {
+            // 一个都没收进，把第一条错误原样交出去：用户要知道是哪个文件、为什么
+            (0, Some(error)) if error.is_unsupported() => {
+                Notice::error("web 端还没有接文件选择器，先在桌面端导入")
+            }
+            (0, Some(error)) => Notice::error(error.to_string()),
+            // 全都收进来了：顺带告诉他是什么编码，省得以后怀疑乱码是自己看错了
+            (n, None) if encodings.len() == 1 => {
+                Notice::info(format!("已导入 {n} 本（{}）", encodings[0]))
+            }
+            (n, None) => Notice::info(format!("已导入 {n} 本")),
+            // 有成的也有没成的：先说成了几本，再说失败几个
+            (n, Some(error)) => {
+                Notice::info(format!("导入 {n} 本，{} 个失败：{error}", failed.len()))
+            }
+        };
+
+        self.shelf
+            .update(cx, |view, cx| view.set_notice(notice, cx));
+        self.revision.changed += 1;
+        cx.notify();
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {

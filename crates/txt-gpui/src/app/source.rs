@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use txt_core::{BookEntry, BookId, LibraryStore, TocEntry};
+use txt_core::{Book, BookEntry, BookId, LibraryStore, TocEntry};
 
 use crate::feature::reading::{OpenAt, Opening, Paragraph};
 use crate::feature::shelf::ShelfBook;
@@ -8,18 +6,26 @@ use crate::feature::shelf::ShelfBook;
 use super::session::Session;
 
 // 数据适配层：把 `LibraryStore` 的原始形状摊成视图直接能吃的东西。
-// 视图不查数据、也不自己拼段落——需要正文的地方都从这里拿
+// 视图不查数据、也不自己拼段落——需要正文的地方都从这里拿。
+//
+// 这里持有 `Box<dyn LibraryStore>` 而不是 `Arc<...>`：导入要能收新书，
+// 而书库是 Root 独占的状态，没必要为了共享再套一层锁。
 pub struct Library {
-    store: Arc<dyn LibraryStore>,
+    store: Box<dyn LibraryStore>,
 }
 
 impl Library {
-    pub fn new(store: Arc<dyn LibraryStore>) -> Self {
+    pub fn new(store: Box<dyn LibraryStore>) -> Self {
         Self { store }
     }
 
     pub fn store(&self) -> &dyn LibraryStore {
         self.store.as_ref()
+    }
+
+    // 收一本新书。`None` 说明这个数据源只读（假数据源没实现 insert）
+    pub fn import(&mut self, book: Book) -> Option<BookEntry> {
+        self.store.insert(book)
     }
 
     pub fn entries(&self) -> Vec<BookEntry> {

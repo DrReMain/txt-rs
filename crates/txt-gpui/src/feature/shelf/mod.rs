@@ -1,7 +1,8 @@
 mod metrics;
 
 pub use metrics::{
-    BOTTOM_PAD, CARD_H, CARD_W, COVER_H, GAP, HEADER_H, META_GAP, META_H, PAD_TOP, size_of,
+    BOTTOM_PAD, CARD_H, CARD_W, COVER_H, GAP, HEADER_H, META_GAP, META_H, PAD_TOP, TITLE_H,
+    TITLE_LINE, TITLE_LINES, size_of,
 };
 
 use gpui::{Context, ElementId, EventEmitter, ScrollHandle, Window, div, prelude::*, px};
@@ -25,6 +26,34 @@ impl ShelfBook {
     }
 }
 
+// 书库顶部那条一次性回执：导入成功/失败都从这里冒出来一句话。
+// 它不弹窗、不占位，只挂在顶栏中间，下一次导入就被替换掉
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Info(String),
+    Error(String),
+}
+
+impl Notice {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self::Info(text.into())
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::Error(text.into())
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Info(text) | Self::Error(text) => text,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
 // 书库只负责"用户点了哪本书 / 点了导入"，不关心导航怎么走
 pub enum ShelfEvent {
     Open(BookId),
@@ -38,6 +67,7 @@ pub enum ShelfEvent {
 pub struct ShelfView {
     books: Vec<ShelfBook>,
     scroll: ScrollHandle,
+    notice: Option<Notice>,
 }
 
 impl EventEmitter<ShelfEvent> for ShelfView {}
@@ -47,6 +77,7 @@ impl ShelfView {
         Self {
             books,
             scroll: ScrollHandle::new(),
+            notice: None,
         }
     }
 
@@ -54,6 +85,25 @@ impl ShelfView {
     pub fn set_books(&mut self, books: Vec<ShelfBook>, cx: &mut Context<Self>) {
         self.books = books;
         cx.notify();
+    }
+
+    // 导入回执：只说一句话，不改变布局（顶栏中间那一格）
+    pub fn set_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notice = Some(notice);
+        cx.notify();
+    }
+
+    pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
+        if self.notice.is_none() {
+            return;
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
     }
 
     #[cfg(test)]
@@ -96,7 +146,33 @@ impl Render for ShelfView {
             .justify_between()
             .px(px(PAD_X))
             .debug_selector(|| "shelf-header".into())
-            .child(div().text_2xl().text_color(shell.text).child("书库"))
+            .child(
+                div()
+                    .flex_none()
+                    .text_2xl()
+                    .text_color(shell.text)
+                    .child("书库"),
+            )
+            // 中间那格只放回执：没有回执时它是空的，顶栏高度不变
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .px(px(tokens::S6))
+                    .flex()
+                    .justify_end()
+                    .text_sm()
+                    .text_ellipsis()
+                    .debug_selector(|| "shelf-notice".into())
+                    .when_some(self.notice.clone(), |el, notice| {
+                        let color = if notice.is_error() {
+                            shell.danger
+                        } else {
+                            shell.text_muted
+                        };
+                        el.text_color(color).child(notice.text().to_owned())
+                    }),
+            )
             .child(
                 div()
                     .id("shelf-import")
@@ -238,16 +314,28 @@ impl ShelfView {
                     .border(px(1.))
                     .border_color(shell.border)
                     .hover(move |s| s.bg(hover_bg).border_color(accent_ring))
+                    // 书名带：固定两行高、垂直居中。超出这一带的部分由 `overflow_hidden` 裁掉，
+                    // 不把"折了几行"这件事交给文本引擎
                     .child(
                         div()
                             .debug_selector(move || title_id.clone())
                             .w_full()
-                            .text_lg()
-                            .text_center()
-                            .text_color(shell.text)
-                            .line_clamp(3)
-                            .text_ellipsis()
-                            .child(entry.title.clone()),
+                            .h(px(TITLE_H))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_lg()
+                                    .text_center()
+                                    .text_color(shell.text)
+                                    .line_height(px(TITLE_LINE))
+                                    .line_clamp(TITLE_LINES as usize)
+                                    .text_ellipsis()
+                                    .child(entry.title.clone()),
+                            ),
                     ),
             )
             .child(

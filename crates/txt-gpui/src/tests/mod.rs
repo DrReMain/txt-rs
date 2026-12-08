@@ -3,6 +3,7 @@ use gpui::{
     size,
 };
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -412,7 +413,7 @@ fn shelf_without_books_shows_only_a_placeholder(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("shelf-import").is_some(), "空库也要能导入");
 }
 
-// 超长书名最多占两行：第三行不许长出来，也不许把卡片撑高
+// 超长书名最多占两行：书名带高度固定，长书名也不许把封面撑变形
 #[gpui::test]
 fn shelf_clamps_a_long_title_to_two_lines(cx: &mut TestAppContext) {
     let books = vec![
@@ -433,16 +434,18 @@ fn shelf_clamps_a_long_title_to_two_lines(cx: &mut TestAppContext) {
 
     let short = cx.debug_bounds("book-1-title").expect("短书名没画出来");
     let long = cx.debug_bounds("book-2-title").expect("长书名没画出来");
-    let two_lines = f32::from(long.size.height);
+
+    // 书名带是两行的固定高度：长书名再长也不该改变这块的高度
+    let two_lines = feature::shelf::TITLE_H;
     assert!(
-        two_lines > f32::from(short.size.height) * 1.5,
-        "长书名没折行：{} vs {}",
-        two_lines,
+        (f32::from(short.size.height) - two_lines).abs() < 0.5,
+        "短书名的带子高度不对：{}",
         short.size.height
     );
     assert!(
-        two_lines <= f32::from(short.size.height) * 2.5,
-        "长书名超过两行了：{two_lines}"
+        (f32::from(long.size.height) - two_lines).abs() < 0.5,
+        "长书名把书名带撑高了：{}",
+        long.size.height
     );
 
     let cover = cx.debug_bounds("book-2-cover").expect("封面没画出来");
@@ -1544,4 +1547,122 @@ fn bar_percent(cx: &VisualTestContext, handle: WindowHandle<Root>) -> f32 {
         let bar = root.overlays().bar.entity().expect("capsule is not open");
         bar.read(app).percent()
     })
+}
+
+// 导入的测试素材：在系统临时目录写一个 txt，跑完删掉
+struct TempTxt(PathBuf);
+
+impl TempTxt {
+    fn write(name: &str, bytes: &[u8]) -> Self {
+        let dir = std::env::temp_dir().join("txt-rs-import");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, bytes).expect("临时文件要能写");
+        Self(path)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for TempTxt {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn shelf_book_count(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+    cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .shelf()
+            .read(app)
+            .book_count()
+    })
+}
+
+fn shelf_notice(cx: &VisualTestContext, handle: WindowHandle<Root>) -> Option<String> {
+    cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .shelf()
+            .read(app)
+            .notice()
+            .map(|notice| notice.text().to_owned())
+    })
+}
+
+// 点"导入"→ 平台弹框 → 给一个 GBK 文件：卡片要出现在书库上，回执要说清编码
+#[gpui::test]
+fn importing_a_gbk_file_adds_a_card_and_says_which_encoding(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let before = shelf_book_count(&cx, handle);
+
+    // GBK 的正文：不解码就会是一屏乱码，这条同时盯住"探测编码"这一步
+    let text = "第一章 甲\n他在灯下读了一页书。\n第二章 乙\n又是一页。\n";
+    let (bytes, _, _) = encoding_rs::GB18030.encode(text);
+    let file = TempTxt::write("导入的gbk书.txt", &bytes);
+
+    let import = center_of(&mut cx, "shelf-import");
+    cx.simulate_click(import, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.cx.did_prompt_for_paths(), "点导入要先弹文件选择器");
+
+    let path = file.path();
+    cx.cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    cx.run_until_parked();
+
+    assert_eq!(
+        shelf_book_count(&cx, handle),
+        before + 1,
+        "书库没多出一本书"
+    );
+    let notice = shelf_notice(&cx, handle).expect("导入之后要有一句回执");
+    assert!(notice.contains("已导入 1 本"), "{notice}");
+    assert!(notice.contains("GB18030"), "{notice}");
+    assert!(cx.debug_bounds("book-1").is_some(), "导入之后卡片要画出来");
+}
+
+// 取消选择不该留下任何痕迹：书本数量与回执都不变
+#[gpui::test]
+fn cancelling_the_file_prompt_changes_nothing(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let before = shelf_book_count(&cx, handle);
+
+    let import = center_of(&mut cx, "shelf-import");
+    cx.simulate_click(import, Modifiers::none());
+    cx.run_until_parked();
+
+    cx.cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+
+    assert_eq!(shelf_book_count(&cx, handle), before);
+    assert!(
+        shelf_notice(&cx, handle).is_none(),
+        "取消之后不该冒出一句回执"
+    );
+}
+
+// 选了一个读不了的文件：要把失败原因说出来，而不是静默什么都不发生
+#[gpui::test]
+fn importing_a_missing_file_reports_the_reason(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let before = shelf_book_count(&cx, handle);
+
+    let import = center_of(&mut cx, "shelf-import");
+    cx.simulate_click(import, Modifiers::none());
+    cx.run_until_parked();
+
+    let missing = std::env::temp_dir().join("txt-rs-test-根本不存在.txt");
+    let _ = std::fs::remove_file(&missing);
+    cx.cx.simulate_path_prompt_response(|_| Some(vec![missing]));
+    cx.run_until_parked();
+
+    assert_eq!(shelf_book_count(&cx, handle), before, "失败不该改动书库");
+    let notice = shelf_notice(&cx, handle).expect("失败要有一句回执");
+    assert!(notice.contains("读不了"), "{notice}");
 }

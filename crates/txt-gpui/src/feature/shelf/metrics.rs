@@ -16,6 +16,15 @@ pub const META_H: f32 = 22.;
 pub const CARD_H: f32 = COVER_H + META_GAP + META_H;
 pub const GAP: f32 = 20.;
 
+// 书名成立在封面里的一块固定高度的文字带：两行、居中对齐。
+//
+// 为什么不只靠 `line_clamp`：clamp 落在"截断"这条路径上，只在量到确切宽度时才生效，
+// 一旦字体回退或量宽时机不对，行数就会漏出来（超长书名会画成三行、把封面中线挤歪）。
+// 固定高度 + 裁切是布局层面的硬约束，与文本引擎的行为无关：位置可算、卡片不会变形
+pub const TITLE_LINE: f32 = 26.;
+pub const TITLE_LINES: f32 = 2.;
+pub const TITLE_H: f32 = TITLE_LINE * TITLE_LINES;
+
 // 书单底部的内边距：滚到底时最后一行下面留出这段，不至于贴着窗口底边。
 // 它算在滚动内容里，所以滚到顶部时内容照样被窗口底边裁掉，顶上不会凭空多出空白
 pub const BOTTOM_PAD: f32 = 40.;
@@ -41,6 +50,11 @@ mod tests {
     #[test]
     fn cards_are_one_cover_plus_one_meta_row() {
         assert_eq!(CARD_H, COVER_H + META_GAP + META_H);
+    }
+
+    #[test]
+    fn title_band_is_exactly_two_lines() {
+        assert_eq!(TITLE_H, TITLE_LINE * 2.);
     }
 
     #[test]
