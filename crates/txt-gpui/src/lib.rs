@@ -22,7 +22,6 @@ fn open_root(cx: &mut App) {
     cx.activate(true);
 }
 
-// 桌面入口。真正的装配在 open_root 里，bin 只负责把控制权交进来
 #[cfg(not(target_family = "wasm"))]
 pub fn run() {
     gpui_platform::application()
@@ -31,10 +30,11 @@ pub fn run() {
 }
 
 // Web 端：由浏览器驱动帧，所以用 run_embedded。
-// 它返回的句柄必须一直持有，drop 掉整个 app 就没了
+// 它返回的句柄必须一直持有，drop 掉整个 app 就没了。
+// 注意这里**不是** wasm 入口：入口是 bin 的 `main()`（trunk 用 wasm-bindgen 把它接上），
+// 如果只靠 `#[wasm_bindgen(start)]`，bin 的空 main 不会引用库，链接器会把整个库丢掉
 #[cfg(target_family = "wasm")]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn start() {
+pub fn run_web() {
     use std::cell::RefCell;
 
     thread_local! {

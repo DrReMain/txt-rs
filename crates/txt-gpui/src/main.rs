@@ -1,5 +1,9 @@
-// 桌面入口只做一件事：把控制权交给库。
-// 装配、路由、数据都在 lib 里，测试与 wasm 走的是同一套代码
+#[cfg(not(target_family = "wasm"))]
 fn main() {
     txt_gpui::run();
+}
+
+#[cfg(target_family = "wasm")]
+fn main() {
+    txt_gpui::run_web();
 }

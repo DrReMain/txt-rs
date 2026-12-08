@@ -319,7 +319,7 @@ fn open_shelf_with(
             .cloned()
             .map(|entry| ShelfBook::new(entry, None))
             .collect::<Vec<_>>();
-        ShelfView::new(books, 0., cx)
+        ShelfView::new(books, cx)
     });
     let visual = VisualTestContext::from_window(handle.into(), cx);
     visual.run_until_parked();
@@ -348,65 +348,57 @@ fn shelf_has_a_header_with_an_import_button(cx: &mut TestAppContext) {
     );
 }
 
-// 只有一本也常驻滚动条：滑块占满轨道，但控件本身必须可见
+// 书单区占满整行（不再给滚动条留那条窄列）：1280 宽下第一行摆 5 张，且宽度吃满窗口
 #[gpui::test]
-fn shelf_scrollbar_is_persistent(cx: &mut TestAppContext) {
-    let (handle, mut cx) = open_shelf(cx, 1, size(px(1280.), px(720.)));
+fn shelf_grid_uses_the_full_width(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_shelf(cx, 8, size(px(1280.), px(720.)));
 
-    let strip = cx.debug_bounds("shelf-scrollbar").expect("滚动条没画出来");
-    let thumb = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
+    let grid = cx.debug_bounds("shelf-grid").expect("书单区没画出来");
+    let first = cx.debug_bounds("book-1").expect("第一张卡片没画出来");
+    let fifth = cx.debug_bounds("book-5").expect("第五张卡片没画出来");
+    let sixth = cx.debug_bounds("book-6").expect("第六张卡片没画出来");
+
+    assert_eq!(first.origin.y, fifth.origin.y, "前五张应该在同一行里");
+    assert!(sixth.origin.y > fifth.origin.y, "第六张应该换到下一行");
     assert!(
-        strip.origin.x > cx.debug_bounds("shelf-grid").unwrap().origin.x,
-        "滚动条应该在书单区右侧"
-    );
-    let (thumb_h, max_scroll) = cx.read(|app| handle.read(app).ok().unwrap().thumb());
-    assert_eq!(max_scroll, 0., "只有一本书不该能滚");
-    assert!(
-        (thumb_h - f32::from(thumb.size.height)).abs() < 1.,
-        "滑块高度和算出来的不一致"
+        (f32::from(grid.size.width) - 1280.).abs() < 1.,
+        "书单区没占满窗口宽：{}",
+        grid.size.width
     );
 }
 
-// 书多到装不下时，点轨道下方能把书单滚到底
+// 滚动交给 gpui 的滚动容器：偏移存在 ScrollHandle 里，滚动内容才带得动底部内边距
 #[gpui::test]
-fn shelf_scrollbar_drag_scrolls_the_grid(cx: &mut TestAppContext) {
-    let (handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
+fn shelf_scrolls_through_the_native_handle(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_shelf(cx, 30, size(px(1280.), px(560.)));
+    let grid = cx.debug_bounds("shelf-grid").expect("书单区没画出来");
 
-    let (_, max_scroll) = cx.read(|app| handle.read(app).ok().unwrap().thumb());
-    assert!(max_scroll > 0., "60 本书在 560 高的窗口里应该装不下");
-
-    let strip = cx.debug_bounds("shelf-scrollbar").expect("滚动条没画出来");
-    let thumb_before = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
+    let max = cx.read(|app| handle.read(app).ok().unwrap().scroll_handle().max_offset());
+    // 30 本 5 列 = 6 行；内容高 = 上内边距 + 行 × CARD_H + 行距 + 底部内边距
+    let rows = 6.;
+    let content_h = feature::shelf::PAD_TOP
+        + rows * feature::shelf::CARD_H
+        + (rows - 1.) * feature::shelf::GAP
+        + feature::shelf::BOTTOM_PAD;
     assert!(
-        cx.debug_bounds("book-60").is_none(),
-        "视口在顶部时，最后一行还轮不到画"
+        (f32::from(max.y) - (content_h - f32::from(grid.size.height))).abs() < 1.5,
+        "可滚动距离把底部内边距漏掉了：{} vs {}",
+        max.y,
+        content_h - f32::from(grid.size.height)
     );
-    cx.simulate_click(
-        gpui::point(
-            strip.origin.x + strip.size.width / 2.,
-            strip.origin.y + strip.size.height - px(2.),
-        ),
-        Modifiers::none(),
-    );
+
+    handle
+        .update(&mut cx.cx, |view, _window, _cx| {
+            view.scroll_handle()
+                .set_offset(gpui::point(px(0.), px(-200.)));
+        })
+        .ok();
     cx.run_until_parked();
 
-    let scroll = cx.read(|app| handle.read(app).ok().unwrap().scroll());
-    assert!(scroll > 0., "点了轨道下方却没滚动：{scroll}");
-    let thumb_after = cx.debug_bounds("shelf-thumb").expect("滑块没了");
-    assert!(
-        thumb_after.origin.y > thumb_before.origin.y,
-        "滑块没有跟着往下走：{} -> {}",
-        thumb_before.origin.y,
-        thumb_after.origin.y
-    );
-    // 只画看得见的那几行：滚到底时第一行早就出画了，最后一行必须画出来
-    assert!(
-        cx.debug_bounds("book-1").is_none(),
-        "滚到底之后第一行不该还留在树里"
-    );
-    assert!(
-        cx.debug_bounds("book-60").is_some(),
-        "滚到底之后最后一行应该画出来"
+    assert_eq!(
+        cx.read(|app| handle.read(app).ok().unwrap().scroll()),
+        200.,
+        "滚动偏移没记住"
     );
 }
 
@@ -417,10 +409,6 @@ fn shelf_without_books_shows_only_a_placeholder(cx: &mut TestAppContext) {
 
     assert!(cx.debug_bounds("shelf-empty").is_some(), "空态没画出来");
     assert!(cx.debug_bounds("shelf-grid").is_none(), "空库不该有书单区");
-    assert!(
-        cx.debug_bounds("shelf-scrollbar").is_none(),
-        "空库不该有滚动条"
-    );
     assert!(cx.debug_bounds("shelf-import").is_some(), "空库也要能导入");
 }
 
@@ -472,7 +460,7 @@ fn shelf_clamps_a_long_title_to_two_lines(cx: &mut TestAppContext) {
 // 书单底部留内边距：滚到底时最后一行下面有空隙，滚到顶上时照旧被窗口底边裁掉
 #[gpui::test]
 fn shelf_leaves_a_gap_below_the_last_row_at_the_bottom(cx: &mut TestAppContext) {
-    let (_handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
+    let (handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
     let grid = cx.debug_bounds("shelf-grid").expect("书单区没画出来");
     let first = cx.debug_bounds("book-1").expect("第一张卡片没画出来");
     assert!(
@@ -480,102 +468,19 @@ fn shelf_leaves_a_gap_below_the_last_row_at_the_bottom(cx: &mut TestAppContext) 
         "视口在顶部时上方不该多出留白"
     );
 
-    // 拖滑块到底
-    let thumb = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
-    let grab = gpui::point(
-        thumb.origin.x + thumb.size.width / 2.,
-        thumb.origin.y + thumb.size.height / 2.,
-    );
-    cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_move(
-        gpui::point(grab.x, px(555.)),
-        Some(MouseButton::Left),
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
-    cx.simulate_mouse_up(
-        gpui::point(grab.x, px(555.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
-
-    let last = cx.debug_bounds("book-60").expect("最后一张卡片没画出来");
-    let gap = grid.origin.y + grid.size.height - (last.origin.y + last.size.height);
+    // 滚到底之后还能再往下走 `BOTTOM_PAD`：这段空隙就是底部内边距
+    let max = cx.read(|app| handle.read(app).ok().unwrap().scroll_handle().max_offset());
+    // 60 本 5 列 = 12 行
+    let rows = 12.;
+    let content_h = feature::shelf::PAD_TOP
+        + rows * feature::shelf::CARD_H
+        + (rows - 1.) * feature::shelf::GAP
+        + feature::shelf::BOTTOM_PAD;
     assert!(
-        (f32::from(gap) - feature::shelf::BOTTOM_PAD).abs() < 1.5,
-        "滚到底时最后一行的下边距不对：{gap}"
-    );
-}
-
-// 拖滑块必须跟手：按下不跳、一格一格跟着走，指针拖出滚动条区也不能断
-#[gpui::test]
-fn dragging_the_thumb_follows_the_pointer(cx: &mut TestAppContext) {
-    let (handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
-    let thumb = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
-    let grab = gpui::point(
-        thumb.origin.x + thumb.size.width / 2.,
-        thumb.origin.y + thumb.size.height / 2.,
-    );
-
-    cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
-    let picked = cx.debug_bounds("shelf-thumb").expect("滑块没了").origin.y;
-    assert!(
-        (f32::from(picked - thumb.origin.y)).abs() < 0.5,
-        "按下那一刻滑块不该跳：{} -> {}",
-        thumb.origin.y,
-        picked
-    );
-
-    // 1:1 跟手：指针下移 40，滑块顶部也正好下移 40
-    cx.simulate_mouse_move(
-        gpui::point(grab.x, grab.y + px(40.)),
-        Some(MouseButton::Left),
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
-    let moved = cx.debug_bounds("shelf-thumb").expect("滑块没了").origin.y;
-    assert!(
-        (f32::from(moved - picked) - 40.).abs() < 1.5,
-        "滑块没按 1:1 跟手：{} -> {}",
-        picked,
-        moved
-    );
-
-    // 水平方向拖到卡片上（已经离开滚动条区），手势不能断
-    let before = cx.read(|app| handle.read(app).expect("root is gone").scroll());
-    cx.simulate_mouse_move(
-        gpui::point(px(200.), grab.y + px(70.)),
-        Some(MouseButton::Left),
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
-    let after = cx.read(|app| handle.read(app).expect("root is gone").scroll());
-    assert!(
-        after > before,
-        "指针拖出滚动条区之后就不再跟随了：{before} -> {after}"
-    );
-
-    cx.simulate_mouse_up(
-        gpui::point(px(200.), grab.y + px(70.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
-    assert!(
-        !cx.read(|app| handle.read(app).expect("root is gone").dragging()),
-        "松手之后还挂着拖动状态"
-    );
-
-    // 松手之后再划过书单不该改滚动位置
-    let settled = cx.read(|app| handle.read(app).expect("root is gone").scroll());
-    cx.simulate_mouse_move(gpui::point(px(600.), px(300.)), None, Modifiers::none());
-    cx.run_until_parked();
-    assert_eq!(
-        settled,
-        cx.read(|app| handle.read(app).expect("root is gone").scroll()),
-        "没按住的时候划过书单不该滚"
+        (f32::from(max.y) - (content_h - f32::from(grid.size.height))).abs() < 1.5,
+        "滚到底的距离和内容高对不上，底部内边距多半没算进去：{} vs {}",
+        max.y,
+        content_h - f32::from(grid.size.height)
     );
 }
 

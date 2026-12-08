@@ -86,8 +86,7 @@ impl Root {
         let library = Library::new(store);
         let session = Session::new();
 
-        let shelf =
-            cx.new(|cx| ShelfView::new(library.shelf_books(&session), chrome::TITLEBAR_H, cx));
+        let shelf = cx.new(|cx| ShelfView::new(library.shelf_books(&session), cx));
         let reading = cx.new(ReadingView::new);
         // 窗口缩放不触发 render，只能靠 bounds 观察者把排版作废
         reading.update(cx, |view, cx| view.watch_resize(window, cx));
