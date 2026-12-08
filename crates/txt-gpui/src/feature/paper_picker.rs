@@ -1,15 +1,13 @@
-use std::time::Duration;
-
 use gpui::{
-    Animation, AnimationExt, App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Window, div, prelude::*, px,
+    App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, Window, div, prelude::*, px,
 };
 
 use crate::assets::FONT_FAMILY;
 use crate::theme::{self, paper, paper::PaperKind, tokens};
+use crate::ui::motion::{self, Phase, Slide};
 use crate::ui::overlay::OverlayView;
+use crate::ui::panel;
 
-const OPEN_MS: u64 = 180;
 // 面板与胶囊的高度差：纸样面板要落在胶囊上方，不能叠在一起
 const BAR_CLEARANCE: f32 = 62.;
 
@@ -41,20 +39,6 @@ impl PaperPicker {
             closing: false,
         }
     }
-
-    fn animation(&self) -> (Animation, bool) {
-        if self.closing {
-            (
-                Animation::new(Duration::from_millis(Self::CLOSE_MS)).with_easing(gpui::quadratic),
-                true,
-            )
-        } else {
-            (
-                Animation::new(Duration::from_millis(OPEN_MS)).with_easing(gpui::ease_in_out),
-                false,
-            )
-        }
-    }
 }
 
 impl OverlayView for PaperPicker {
@@ -76,30 +60,13 @@ impl OverlayView for PaperPicker {
 impl Render for PaperPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::shell();
-        let (anim, reversed) = self.animation();
-        let anim_id = if reversed {
-            "paper-picker-out"
+        let phase = if self.closing {
+            Phase::Closing
         } else {
-            "paper-picker-in"
+            Phase::Opening
         };
-        let progress = move |delta: f32| if reversed { 1. - delta } else { delta };
-        let panel_progress = progress;
-        let clear_progress = progress;
+        let anim = motion::animation::<Self>(phase);
         let interactive = !self.closing;
-
-        let mut clear = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .debug_selector(|| "paper-picker-clear".into());
-        if interactive {
-            // 与胶囊同一条约定：退场时不 occlude，把点击让给下面的东西
-            clear = clear.occlude().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _ev, _window, cx| cx.emit(DismissEvent)),
-            );
-        }
 
         // 逐个构造而不是 map：listener 要 &mut cx，闭包里捕获会和外层的借用打架
         let mut swatches = Vec::with_capacity(PaperKind::ALL.len());
@@ -107,16 +74,26 @@ impl Render for PaperPicker {
             swatches.push(self.swatch(kind, theme, cx));
         }
 
+        let panel = panel::floating_panel("paper-picker", &self.focus, cx)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(tokens::S5))
+            .p(px(tokens::S5))
+            .font_family(FONT_FAMILY)
+            .children(swatches);
+
         div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .child(
-                clear.with_animation(anim_id, anim.clone(), move |el, delta| {
-                    el.opacity(clear_progress(delta))
-                }),
-            )
+            .child(motion::fade(
+                panel::scrim("paper-picker-clear", interactive, cx),
+                "paper-picker-fade",
+                anim.clone(),
+                phase,
+            ))
             .child(
                 div()
                     .absolute()
@@ -126,41 +103,15 @@ impl Render for PaperPicker {
                     .flex()
                     .justify_center()
                     .pb(px(tokens::S9 + BAR_CLEARANCE))
-                    .child(
-                        div()
-                            .id("paper-picker")
-                            .debug_selector(|| "paper-picker".into())
-                            .occlude()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(tokens::S5))
-                            .p(px(tokens::S5))
-                            .rounded(px(tokens::R_LG))
-                            .bg(theme.surface)
-                            .border(px(1.))
-                            .border_color(theme.border)
-                            .shadow(vec![gpui::BoxShadow {
-                                color: gpui::rgba(0x000000e6).into(),
-                                offset: gpui::point(px(0.), px(8.)),
-                                blur_radius: px(28.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
-                            .track_focus(&self.focus)
-                            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, _window, cx| {
-                                if ev.keystroke.key == "escape" {
-                                    cx.emit(DismissEvent);
-                                }
-                            }))
-                            .children(swatches)
-                            .with_animation(anim_id, anim, move |el, delta| {
-                                let t = panel_progress(delta);
-                                el.opacity(t).mb(px(-12. * (1. - t)))
-                            }),
-                    ),
+                    .child(motion::fade_slide(
+                        panel,
+                        "paper-picker-slide",
+                        anim,
+                        phase,
+                        Slide::Up,
+                        tokens::S7,
+                    )),
             )
-            .font_family(FONT_FAMILY)
     }
 }
 

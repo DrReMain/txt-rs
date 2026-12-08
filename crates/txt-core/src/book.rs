@@ -1,8 +1,14 @@
 use core::fmt;
-use core::ops::Range;
 use std::sync::Arc;
 
 use crate::split;
+use crate::store::TocEntry;
+
+// 章节正文的一段字节区间。指向 `Book.text`，不复制
+pub type Body = core::ops::Range<u32>;
+
+// 单本上限：章内偏移是 u32，超过就没法再用一个数表示"第几个字节"
+pub const MAX_BYTES: usize = u32::MAX as usize;
 
 // 一本已切好章的书。
 //
@@ -16,6 +22,7 @@ pub struct Book {
     chapters: Vec<Chapter>,
 }
 
+// 一章。标题已从正文里剥掉，`body` 只覆盖正文
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
     // 连续，从 1 起，只表示顺序：原文写"第一回"还是"第 7 章"都只留在 title 里
@@ -23,12 +30,30 @@ pub struct Chapter {
     // 原文标题行（已去掉行尾符），没有标题的章为 None
     pub title: Option<String>,
     // 指向全文的正文段，已排除标题行
-    pub body: Range<u32>,
+    pub body: Body,
 }
 
 // 书号：由"内容指纹 + 字节数"派生，只含小写十六进制与一个连字符，可安全拼进路径
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BookId(String);
+
+// 造书失败的唯一原因：太长。留着这个类型，是因为真实导入要能报错而不是 panic
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookError {
+    pub bytes: usize,
+}
+
+impl fmt::Display for BookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "单本 {} 字节，超过 {} 上限；换成 64 位偏移才能收下",
+            self.bytes, MAX_BYTES
+        )
+    }
+}
+
+impl core::error::Error for BookError {}
 
 impl BookId {
     pub fn derive(hash: u64, bytes: u64) -> Self {
@@ -80,12 +105,12 @@ pub fn content_hash(bytes: &[u8]) -> u64 {
 }
 
 impl Book {
-    pub fn new(title: impl Into<String>, text: impl Into<Arc<str>>) -> Self {
+    // 导入路径必须走这个：超长要报错，不能把界面搞崩
+    pub fn try_new(title: impl Into<String>, text: impl Into<Arc<str>>) -> Result<Self, BookError> {
         let text = text.into();
-        assert!(
-            text.len() <= u32::MAX as usize,
-            "单本超过 4GB 需要换 64 位偏移"
-        );
+        if text.len() > MAX_BYTES {
+            return Err(BookError { bytes: text.len() });
+        }
 
         let id = BookId::derive(content_hash(text.as_bytes()), text.len() as u64);
         let chapters = split::split(&text)
@@ -98,12 +123,17 @@ impl Book {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             id,
             title: title.into(),
             text,
             chapters,
-        }
+        })
+    }
+
+    // 假数据与测试用的便捷版：书太长了就是程序错误，不是用户错误
+    pub fn new(title: impl Into<String>, text: impl Into<Arc<str>>) -> Self {
+        Self::try_new(title, text).expect("单本超过 4GB 需要换 64 位偏移")
     }
 
     pub fn id(&self) -> BookId {
@@ -155,10 +185,13 @@ impl Book {
     }
 
     // 目录：只够画侧栏，不带正文
-    pub fn toc(&self) -> Vec<(u32, Option<String>)> {
+    pub fn toc(&self) -> Vec<TocEntry> {
         self.chapters
             .iter()
-            .map(|chapter| (chapter.number, chapter.title.clone()))
+            .map(|chapter| TocEntry {
+                number: chapter.number,
+                title: chapter.title.clone(),
+            })
             .collect()
     }
 }
@@ -230,9 +263,25 @@ mod tests {
         assert_eq!(
             book.toc(),
             vec![
-                (1, Some("第一回 甲".to_owned())),
-                (2, Some("第二回 乙".to_owned())),
+                TocEntry {
+                    number: 1,
+                    title: Some("第一回 甲".to_owned()),
+                },
+                TocEntry {
+                    number: 2,
+                    title: Some("第二回 乙".to_owned()),
+                },
             ]
         );
+    }
+
+    // 导入路径要能报错：变成 panic 就等于把用户的文件当程序 bug
+    #[test]
+    fn oversized_text_is_an_error_not_a_panic() {
+        let text = "x".repeat(MAX_BYTES + 1);
+        match Book::try_new("太大", text) {
+            Err(err) => assert_eq!(err.bytes, MAX_BYTES + 1),
+            Ok(_) => panic!("超长的书应该被拒绝"),
+        }
     }
 }

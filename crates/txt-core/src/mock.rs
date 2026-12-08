@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::book::{Book, BookId, Chapter};
-use crate::store::{BookEntry, LibraryStore};
+use crate::store::{BookEntry, LibraryStore, TocEntry};
 
 // fixture 全部是合成文本：不引用任何作品原文，因此没有版权风险。
 // 书名叫什么只影响界面上显示的一行字，正文与任何同名作品无关。
@@ -16,7 +16,7 @@ const XIYOU: &str = include_str!("../fixtures/xiyou.txt");
 const RULIN: &str = include_str!("../fixtures/rulin.txt");
 const EXTREME: &str = include_str!("../fixtures/extreme.txt");
 
-// 纯内存的假数据源。它的价值不在于"假"，而在于它和真实解析器实现同一个 trait：
+// 纯内存的假数据源。它的价值不在于"假"，而在于它与真实解析器实现同一个 trait：
 // 将来换成真存储时，界面一行不改
 pub struct MockLibrary {
     books: Vec<Book>,
@@ -51,7 +51,7 @@ impl Default for MockLibrary {
 }
 
 impl LibraryStore for MockLibrary {
-    fn books(&self) -> Vec<BookEntry> {
+    fn list(&self) -> Vec<BookEntry> {
         self.books
             .iter()
             .map(|book| BookEntry {
@@ -63,16 +63,16 @@ impl LibraryStore for MockLibrary {
             .collect()
     }
 
-    fn toc(&self, book: BookId) -> Option<Vec<(u32, Option<String>)>> {
-        Some(self.find(&book)?.toc())
+    fn toc(&self, book: &BookId) -> Vec<TocEntry> {
+        self.find(book).map(Book::toc).unwrap_or_default()
     }
 
-    fn chapter(&self, book: BookId, number: u32) -> Option<Chapter> {
-        self.find(&book)?.chapter(number).cloned()
+    fn chapter(&self, book: &BookId, number: u32) -> Option<Chapter> {
+        self.find(book)?.chapter(number).cloned()
     }
 
-    fn text(&self, book: BookId) -> Option<Arc<str>> {
-        Some(self.find(&book)?.text().clone())
+    fn text(&self, book: &BookId) -> Option<Arc<str>> {
+        Some(self.find(book)?.text().clone())
     }
 }
 
@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn shelf_has_four_books_with_unique_ids() {
         let library = MockLibrary::new();
-        let entries = library.books();
+        let entries = library.list();
 
         assert_eq!(entries.len(), 4);
 
@@ -109,21 +109,20 @@ mod tests {
     fn toc_matches_the_book_and_every_chapter_is_readable() {
         let library = MockLibrary::new();
 
-        for entry in library.books() {
-            let toc = library.toc(entry.id.clone()).expect("书目里的书必须有目录");
+        for entry in library.list() {
+            let toc = library.toc(&entry.id);
             assert_eq!(toc.len() as u32, entry.chapters);
+            assert!(
+                library.entry(&entry.id).is_some(),
+                "默认的 entry 应该找得到账目"
+            );
 
-            for (number, title) in toc {
+            for row in toc {
                 let chapter = library
-                    .chapter(entry.id.clone(), number)
+                    .chapter(&entry.id, row.number)
                     .expect("目录里的每一章都要能取到");
-                assert_eq!(chapter.title, title);
-                assert!(
-                    !library
-                        .text(entry.id.clone())
-                        .expect("全文必须在")
-                        .is_empty()
-                );
+                assert_eq!(chapter.title, row.title);
+                assert!(!library.text(&entry.id).expect("全文必须在").is_empty());
             }
         }
     }
@@ -141,19 +140,19 @@ mod tests {
     fn extreme_sample_covers_the_edges() {
         let library = MockLibrary::new();
         let extreme = library
-            .books()
+            .list()
             .into_iter()
             .find(|entry| entry.title == "极端样本")
             .expect("极端样本必须在书库里");
 
-        let toc = library.toc(extreme.id.clone()).unwrap();
+        let toc = library.toc(&extreme.id);
 
         // 前言没有标题
-        assert_eq!(toc[0].1, None);
+        assert_eq!(toc[0].title, None);
 
         // 有一个巨段：正文里没有任何换行
-        let giant = library.chapter(extreme.id.clone(), 2).unwrap();
-        let text = library.text(extreme.id).unwrap();
+        let giant = library.chapter(&extreme.id, 2).unwrap();
+        let text = library.text(&extreme.id).unwrap();
         let body = &text[giant.body.start as usize..giant.body.end as usize];
         assert!(!body.trim().contains('\n'), "巨段里不该有换行，用来压排版");
         assert!(body.trim().chars().count() > 300);
@@ -164,11 +163,12 @@ mod tests {
         let library = MockLibrary::new();
         let missing = BookId::derive(1, 2);
 
-        assert!(library.toc(missing.clone()).is_none());
-        assert!(library.chapter(missing.clone(), 1).is_none());
-        assert!(library.text(missing).is_none());
+        assert!(library.toc(&missing).is_empty());
+        assert!(library.chapter(&missing, 1).is_none());
+        assert!(library.text(&missing).is_none());
+        assert!(library.entry(&missing).is_none());
 
-        let first = library.books()[0].id.clone();
-        assert!(library.chapter(first, 999).is_none());
+        let first = library.list()[0].id.clone();
+        assert!(library.chapter(&first, 999).is_none());
     }
 }

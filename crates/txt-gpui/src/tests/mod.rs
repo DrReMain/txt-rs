@@ -1,0 +1,1642 @@
+use gpui::{
+    Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle, px,
+    size,
+};
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use txt_core::{BookEntry, BookId, Chapter, LibraryStore, TocEntry};
+
+use super::*;
+use crate::feature::directory::DirectoryView;
+use crate::feature::font_size_picker::FontSizePicker;
+use crate::feature::reading::FONT_SIZE_DEFAULT;
+use crate::theme::paper::PaperKind;
+use crate::ui::overlay::OverlayView;
+use feature::shelf::{ShelfBook, ShelfView};
+
+// 取某个 selector 的中心点，没画出来就 panic 并报出是谁
+fn center_of(cx: &mut VisualTestContext, id: &'static str) -> Point<Pixels> {
+    cx.debug_bounds(id)
+        .unwrap_or_else(|| panic!("{id} was not drawn"))
+        .center()
+}
+
+// (路由, 阅读页拿到的书, 提交版本, 绘制版本)
+fn snapshot(
+    cx: &VisualTestContext,
+    handle: WindowHandle<Root>,
+) -> (Route, Option<BookId>, u64, u64) {
+    cx.read(|app| {
+        let root = handle.read(app).expect("root view is gone");
+        (
+            root.route().clone(),
+            root.reading().read(app).book(),
+            root.rev(),
+            root.seen_rev(),
+        )
+    })
+}
+
+fn history_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+    cx.read(|app| handle.read(app).expect("root is gone").history_len())
+}
+
+fn paper_of(cx: &VisualTestContext, handle: WindowHandle<Root>) -> PaperKind {
+    cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .reading()
+            .read(app)
+            .paper()
+    })
+}
+
+// 关掉动效再开窗：headless 里推不动动画帧，布局会停在起始位置，点不到目标
+fn open_app(cx: &mut TestAppContext) -> (WindowHandle<Root>, VisualTestContext) {
+    open_app_sized(cx, size(px(1280.), px(720.)))
+}
+
+// 需要多页的测试用矮窗口：假书一章就十几行，720 高刚好一页放得下
+fn open_app_sized(
+    cx: &mut TestAppContext,
+    window_size: gpui::Size<Pixels>,
+) -> (WindowHandle<Root>, VisualTestContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    // 分页要真量行数：没有字体的话 shape_text 只能退回"每段一行"
+    cx.update(|cx| {
+        cx.text_system()
+            .add_fonts(crate::assets::fonts())
+            .expect("failed to load bundled fonts");
+    });
+    let handle = cx.open_window(window_size, Root::new);
+    let visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    (handle, visual)
+}
+
+// 矮窗口里书库的卡片会被裁到看不见，点不到，只能直接走"点开一本书"那条路
+fn open_first_book(
+    cx: &mut TestAppContext,
+    window_size: gpui::Size<Pixels>,
+) -> (WindowHandle<Root>, VisualTestContext) {
+    let (handle, mut cx) = open_app_sized(cx, window_size);
+    handle
+        .update(&mut cx.cx, |root, window, cx| {
+            let book = root.library().entries()[0].id.clone();
+            root.navigate(
+                Route::Reading {
+                    book: book.clone(),
+                    chapter: 1,
+                },
+                cx,
+            );
+            window.focus(root.focus_handle(), cx);
+        })
+        .ok();
+    cx.run_until_parked();
+    (handle, cx)
+}
+
+// 进入阅读页并弹出胶囊，供下面几条测试复用
+fn open_reading_and_bar(cx: &mut VisualTestContext) {
+    let target = center_of(cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+}
+
+// 再点胶囊里的"目录"，进入抽屉
+fn open_reading_and_directory(cx: &mut VisualTestContext) {
+    open_reading_and_bar(cx);
+    let target = center_of(cx, "reader-directory");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+}
+
+// 默认只有正文：胶囊、抽屉、返回都不该露面
+#[gpui::test]
+fn reading_page_starts_without_any_chrome(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("reading-page").is_some(), "没切到阅读页");
+    assert!(cx.debug_bounds("zone-center").is_some(), "热区没铺上");
+    assert!(cx.debug_bounds("reader-bar").is_none(), "胶囊不该默认出现");
+    assert!(cx.debug_bounds("directory-scrim").is_none());
+
+    let (route, book, rev, seen) = snapshot(&cx, handle);
+    assert!(
+        matches!(route, Route::Reading { chapter: 1, .. }),
+        "点第一本书应进第 1 章，实际 {route:?}"
+    );
+    assert!(book.is_some(), "路由变了，但子 view 没拿到参数");
+    assert_eq!((rev, seen), (1, 1), "状态变了，但这一版没被画出来");
+}
+
+// 点中间热区弹胶囊，胶囊里的返回直接回书库
+#[gpui::test]
+fn center_zone_opens_the_bar_and_back_returns_to_shelf(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+
+    assert!(
+        cx.debug_bounds("reader-bar").is_some(),
+        "点中间热区没弹胶囊"
+    );
+
+    let target = center_of(&mut cx, "reader-back");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("shelf-page").is_some(), "返回没回书库");
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "回书库后胶囊该没了"
+    );
+    assert_eq!(snapshot(&cx, handle).0, Route::Shelf);
+    assert_eq!(history_len(&cx, handle), 1, "历史栈应该只剩书库");
+}
+
+// 再点一次中间热区应该收起胶囊（toggle）
+#[gpui::test]
+fn center_zone_toggles_the_bar(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+    assert!(cx.debug_bounds("reader-bar").is_some());
+
+    // 胶囊挡住了下半屏，点上方中间区域
+    let target = cx
+        .debug_bounds("zone-center")
+        .expect("zone not drawn")
+        .origin
+        + gpui::point(px(400.), px(40.));
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "再点一次中间热区应收起胶囊"
+    );
+}
+
+// 点胶囊的遮罩层也能收起
+#[gpui::test]
+fn clicking_outside_the_bar_dismisses_it(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+    assert!(cx.debug_bounds("reader-bar").is_some());
+
+    let clear = center_of(&mut cx, "reader-bar-clear");
+    cx.simulate_click(clear, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "点空白处没收起胶囊"
+    );
+}
+
+// 胶囊里的"目录"打开抽屉，并把胶囊让开
+#[gpui::test]
+fn bar_directory_opens_the_drawer(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_some(),
+        "点目录没开抽屉"
+    );
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "开抽屉时胶囊该让位"
+    );
+    assert!(
+        cx.debug_bounds("chapter-list").is_some(),
+        "章节列表没画出来"
+    );
+}
+
+// 跳章是"就地替换"当前页：历史长度不变，返回直接回书库
+#[gpui::test]
+fn jumping_a_chapter_replaces_the_current_entry(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+
+    let target = center_of(&mut cx, "chapter-2");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_none(),
+        "选完章该关掉目录"
+    );
+    let (route, book, rev, seen) = snapshot(&cx, handle);
+    assert!(
+        matches!(route, Route::Reading { chapter: 2, .. }),
+        "跳章后路由没变：{route:?}"
+    );
+    assert!(book.is_some(), "跳章后子 view 应拿到书");
+    assert_eq!((rev, seen), (2, 2), "跳章这一版没被画出来");
+    assert_eq!(history_len(&cx, handle), 2, "跳章不该往历史里压新的一项");
+
+    // 返回得先把胶囊叫出来
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-back");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(snapshot(&cx, handle).0, Route::Shelf, "返回应直接回书库");
+}
+
+// 造一个只有书单、没有正文的 store：书库的滚动与空态只关心条目数量
+struct ShelfStore {
+    books: Vec<BookEntry>,
+}
+
+impl LibraryStore for ShelfStore {
+    fn list(&self) -> Vec<BookEntry> {
+        self.books.clone()
+    }
+
+    fn toc(&self, _book: &BookId) -> Vec<TocEntry> {
+        Vec::new()
+    }
+
+    fn chapter(&self, _book: &BookId, _number: u32) -> Option<Chapter> {
+        None
+    }
+
+    fn text(&self, _book: &BookId) -> Option<Arc<str>> {
+        None
+    }
+}
+
+// 只开一个书库视图的窗口，不经过 Root
+fn open_shelf(
+    cx: &mut TestAppContext,
+    count: usize,
+    window_size: gpui::Size<Pixels>,
+) -> (WindowHandle<feature::shelf::ShelfView>, VisualTestContext) {
+    let books = (0..count)
+        .map(|index| BookEntry {
+            id: BookId::derive(index as u64 + 1, 1024),
+            title: format!("测试书 {}", index + 1),
+            chapters: 12,
+            bytes: 48 * 1024,
+        })
+        .collect::<Vec<_>>();
+    open_shelf_with(cx, books, window_size)
+}
+
+fn open_shelf_with(
+    cx: &mut TestAppContext,
+    books: Vec<BookEntry>,
+    window_size: gpui::Size<Pixels>,
+) -> (WindowHandle<feature::shelf::ShelfView>, VisualTestContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update(|cx| {
+        cx.text_system()
+            .add_fonts(crate::assets::fonts())
+            .expect("failed to load bundled fonts");
+    });
+
+    let store = Arc::new(ShelfStore { books });
+
+    let handle = cx.open_window(window_size, move |_window, cx| {
+        let books = store
+            .books
+            .iter()
+            .cloned()
+            .map(|entry| ShelfBook::new(entry, None))
+            .collect::<Vec<_>>();
+        ShelfView::new(books, 0., cx)
+    });
+    let visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    (handle, visual)
+}
+
+// 顶栏常驻：左"书库"、右"导入"，下面是书单
+#[gpui::test]
+fn shelf_has_a_header_with_an_import_button(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_shelf(cx, 4, size(px(1280.), px(720.)));
+
+    let header = cx.debug_bounds("shelf-header").expect("顶栏没画出来");
+    let grid = cx.debug_bounds("shelf-grid").expect("书单区没画出来");
+    assert!(
+        grid.origin.y >= header.origin.y + header.size.height,
+        "书单区压到顶栏上了"
+    );
+    assert!(
+        cx.debug_bounds("shelf-import").is_some(),
+        "导入按钮没画出来"
+    );
+    assert!(cx.debug_bounds("book-1").is_some(), "第一张卡片没画出来");
+    assert!(
+        cx.debug_bounds("shelf-empty").is_none(),
+        "有书的时候不该出现空态"
+    );
+}
+
+// 只有一本也常驻滚动条：滑块占满轨道，但控件本身必须可见
+#[gpui::test]
+fn shelf_scrollbar_is_persistent(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_shelf(cx, 1, size(px(1280.), px(720.)));
+
+    let strip = cx.debug_bounds("shelf-scrollbar").expect("滚动条没画出来");
+    let thumb = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
+    assert!(
+        strip.origin.x > cx.debug_bounds("shelf-grid").unwrap().origin.x,
+        "滚动条应该在书单区右侧"
+    );
+    let (thumb_h, max_scroll) = cx.read(|app| handle.read(app).ok().unwrap().thumb());
+    assert_eq!(max_scroll, 0., "只有一本书不该能滚");
+    assert!(
+        (thumb_h - f32::from(thumb.size.height)).abs() < 1.,
+        "滑块高度和算出来的不一致"
+    );
+}
+
+// 书多到装不下时，点轨道下方能把书单滚到底
+#[gpui::test]
+fn shelf_scrollbar_drag_scrolls_the_grid(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
+
+    let (_, max_scroll) = cx.read(|app| handle.read(app).ok().unwrap().thumb());
+    assert!(max_scroll > 0., "60 本书在 560 高的窗口里应该装不下");
+
+    let strip = cx.debug_bounds("shelf-scrollbar").expect("滚动条没画出来");
+    let thumb_before = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
+    assert!(
+        cx.debug_bounds("book-60").is_none(),
+        "视口在顶部时，最后一行还轮不到画"
+    );
+    cx.simulate_click(
+        gpui::point(
+            strip.origin.x + strip.size.width / 2.,
+            strip.origin.y + strip.size.height - px(2.),
+        ),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    let scroll = cx.read(|app| handle.read(app).ok().unwrap().scroll());
+    assert!(scroll > 0., "点了轨道下方却没滚动：{scroll}");
+    let thumb_after = cx.debug_bounds("shelf-thumb").expect("滑块没了");
+    assert!(
+        thumb_after.origin.y > thumb_before.origin.y,
+        "滑块没有跟着往下走：{} -> {}",
+        thumb_before.origin.y,
+        thumb_after.origin.y
+    );
+    // 只画看得见的那几行：滚到底时第一行早就出画了，最后一行必须画出来
+    assert!(
+        cx.debug_bounds("book-1").is_none(),
+        "滚到底之后第一行不该还留在树里"
+    );
+    assert!(
+        cx.debug_bounds("book-60").is_some(),
+        "滚到底之后最后一行应该画出来"
+    );
+}
+
+// 空库：只有一句占位，展示区和滚动条区都不出现
+#[gpui::test]
+fn shelf_without_books_shows_only_a_placeholder(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_shelf(cx, 0, size(px(1280.), px(720.)));
+
+    assert!(cx.debug_bounds("shelf-empty").is_some(), "空态没画出来");
+    assert!(cx.debug_bounds("shelf-grid").is_none(), "空库不该有书单区");
+    assert!(
+        cx.debug_bounds("shelf-scrollbar").is_none(),
+        "空库不该有滚动条"
+    );
+    assert!(cx.debug_bounds("shelf-import").is_some(), "空库也要能导入");
+}
+
+// 超长书名最多占两行：第三行不许长出来，也不许把卡片撑高
+#[gpui::test]
+fn shelf_clamps_a_long_title_to_two_lines(cx: &mut TestAppContext) {
+    let books = vec![
+        BookEntry {
+            id: BookId::derive(1, 1024),
+            title: "短".into(),
+            chapters: 3,
+            bytes: 12 * 1024,
+        },
+        BookEntry {
+            id: BookId::derive(2, 1024),
+            title: "一个非常非常长的书名用来测试两行截断".repeat(4),
+            chapters: 9,
+            bytes: 88 * 1024,
+        },
+    ];
+    let (_handle, mut cx) = open_shelf_with(cx, books, size(px(1280.), px(720.)));
+
+    let short = cx.debug_bounds("book-1-title").expect("短书名没画出来");
+    let long = cx.debug_bounds("book-2-title").expect("长书名没画出来");
+    let two_lines = f32::from(long.size.height);
+    assert!(
+        two_lines > f32::from(short.size.height) * 1.5,
+        "长书名没折行：{} vs {}",
+        two_lines,
+        short.size.height
+    );
+    assert!(
+        two_lines <= f32::from(short.size.height) * 2.5,
+        "长书名超过两行了：{two_lines}"
+    );
+
+    let cover = cx.debug_bounds("book-2-cover").expect("封面没画出来");
+    assert!(
+        long.origin.y + long.size.height <= cover.origin.y + cover.size.height,
+        "书名溢出封面"
+    );
+    assert_eq!(
+        cx.debug_bounds("book-1").unwrap().size.height,
+        cx.debug_bounds("book-2").unwrap().size.height,
+        "书名长短不该影响卡片高度"
+    );
+}
+
+// 书单底部留内边距：滚到底时最后一行下面有空隙，滚到顶上时照旧被窗口底边裁掉
+#[gpui::test]
+fn shelf_leaves_a_gap_below_the_last_row_at_the_bottom(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
+    let grid = cx.debug_bounds("shelf-grid").expect("书单区没画出来");
+    let first = cx.debug_bounds("book-1").expect("第一张卡片没画出来");
+    assert!(
+        f32::from(first.origin.y - grid.origin.y) <= 16.,
+        "视口在顶部时上方不该多出留白"
+    );
+
+    // 拖滑块到底
+    let thumb = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
+    let grab = gpui::point(
+        thumb.origin.x + thumb.size.width / 2.,
+        thumb.origin.y + thumb.size.height / 2.,
+    );
+    cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        gpui::point(grab.x, px(555.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.simulate_mouse_up(
+        gpui::point(grab.x, px(555.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    let last = cx.debug_bounds("book-60").expect("最后一张卡片没画出来");
+    let gap = grid.origin.y + grid.size.height - (last.origin.y + last.size.height);
+    assert!(
+        (f32::from(gap) - feature::shelf::BOTTOM_PAD).abs() < 1.5,
+        "滚到底时最后一行的下边距不对：{gap}"
+    );
+}
+
+// 拖滑块必须跟手：按下不跳、一格一格跟着走，指针拖出滚动条区也不能断
+#[gpui::test]
+fn dragging_the_thumb_follows_the_pointer(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_shelf(cx, 60, size(px(1280.), px(560.)));
+    let thumb = cx.debug_bounds("shelf-thumb").expect("滑块没画出来");
+    let grab = gpui::point(
+        thumb.origin.x + thumb.size.width / 2.,
+        thumb.origin.y + thumb.size.height / 2.,
+    );
+
+    cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let picked = cx.debug_bounds("shelf-thumb").expect("滑块没了").origin.y;
+    assert!(
+        (f32::from(picked - thumb.origin.y)).abs() < 0.5,
+        "按下那一刻滑块不该跳：{} -> {}",
+        thumb.origin.y,
+        picked
+    );
+
+    // 1:1 跟手：指针下移 40，滑块顶部也正好下移 40
+    cx.simulate_mouse_move(
+        gpui::point(grab.x, grab.y + px(40.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let moved = cx.debug_bounds("shelf-thumb").expect("滑块没了").origin.y;
+    assert!(
+        (f32::from(moved - picked) - 40.).abs() < 1.5,
+        "滑块没按 1:1 跟手：{} -> {}",
+        picked,
+        moved
+    );
+
+    // 水平方向拖到卡片上（已经离开滚动条区），手势不能断
+    let before = cx.read(|app| handle.read(app).expect("root is gone").scroll());
+    cx.simulate_mouse_move(
+        gpui::point(px(200.), grab.y + px(70.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let after = cx.read(|app| handle.read(app).expect("root is gone").scroll());
+    assert!(
+        after > before,
+        "指针拖出滚动条区之后就不再跟随了：{before} -> {after}"
+    );
+
+    cx.simulate_mouse_up(
+        gpui::point(px(200.), grab.y + px(70.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|app| handle.read(app).expect("root is gone").dragging()),
+        "松手之后还挂着拖动状态"
+    );
+
+    // 松手之后再划过书单不该改滚动位置
+    let settled = cx.read(|app| handle.read(app).expect("root is gone").scroll());
+    cx.simulate_mouse_move(gpui::point(px(600.), px(300.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        settled,
+        cx.read(|app| handle.read(app).expect("root is gone").scroll()),
+        "没按住的时候划过书单不该滚"
+    );
+}
+
+// 书库页面结构：封面画书名，封面下面一行账目，封面里没有书脊装饰
+#[gpui::test]
+fn shelf_card_puts_the_title_on_the_cover(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_shelf(cx, 4, size(px(1280.), px(720.)));
+
+    let card = cx.debug_bounds("book-1").expect("卡片没画出来");
+    let cover = cx.debug_bounds("book-1-cover").expect("封面没画出来");
+    let title = cx.debug_bounds("book-1-title").expect("书名没画出来");
+    assert!(
+        (f32::from(cover.size.width) - f32::from(card.size.width)).abs() < 0.5,
+        "封面应该和卡片一样宽"
+    );
+    assert!(
+        title.origin.y >= cover.origin.y
+            && title.origin.y + title.size.height <= cover.origin.y + cover.size.height,
+        "书名跑到封面外面了"
+    );
+    assert!(
+        f32::from(card.size.height) - f32::from(cover.size.height) > 0.,
+        "封面下面应该还有一行账目"
+    );
+}
+
+#[gpui::test]
+fn clicking_the_scrim_dismisses_the_directory(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+
+    // 遮罩中心落在面板右侧空白处
+    let scrim = center_of(&mut cx, "directory-scrim");
+    cx.simulate_click(scrim, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_none(),
+        "点外部没关掉目录"
+    );
+    assert!(
+        cx.debug_bounds("reading-page").is_some(),
+        "关掉目录后应仍在阅读页"
+    );
+    assert!(
+        matches!(snapshot(&cx, handle).0, Route::Reading { chapter: 1, .. }),
+        "关掉目录后应仍在第 1 章"
+    );
+}
+
+// occlude 生效：点面板里面的空白不该把浮层关掉
+#[gpui::test]
+fn clicking_inside_the_panel_keeps_it_open(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+
+    let panel = cx.debug_bounds("directory-panel").expect("panel not drawn");
+    let inside = gpui::point(
+        panel.origin.x + panel.size.width - px(8.),
+        panel.origin.y + px(8.),
+    );
+    cx.simulate_click(inside, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_some(),
+        "点面板内部不该关掉浮层（occlude 丢了）"
+    );
+}
+
+// 打开时给了焦点，Esc 才能收到
+#[gpui::test]
+fn escape_closes_the_directory(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+    assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_none(),
+        "Esc 没关掉目录（多半是打开时没给焦点）"
+    );
+    assert!(
+        cx.debug_bounds("reading-page").is_some(),
+        "关掉目录后应仍在阅读页"
+    );
+}
+
+// 胶囊里的"纸张"打开纸样面板，并把胶囊让开
+#[gpui::test]
+fn bar_paper_opens_the_picker(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+
+    let target = center_of(&mut cx, "reader-paper");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("paper-picker").is_some(),
+        "点纸张没开纸样面板"
+    );
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "开纸样面板时胶囊该让位"
+    );
+    // 三张纸都得在，缺一张就说明预设列表和画面脱钩了
+    for code in ["graphite", "sepia", "rice"] {
+        let id = match code {
+            "graphite" => "paper-graphite",
+            "sepia" => "paper-sepia",
+            _ => "paper-rice",
+        };
+        assert!(cx.debug_bounds(id).is_some(), "{} 的纸样没画出来", code);
+    }
+}
+
+// 选中一张纸：面板收起，阅读页换成那张纸，纸纹层重新铺
+#[gpui::test]
+fn picking_a_paper_repaints_the_page(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+    let target = center_of(&mut cx, "reader-paper");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(paper_of(&cx, handle), PaperKind::Graphite, "默认该是石墨");
+
+    let target = center_of(&mut cx, "paper-rice");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(paper_of(&cx, handle), PaperKind::Rice, "选了宣纸没生效");
+    assert!(
+        cx.debug_bounds("paper-picker").is_none(),
+        "选完纸面板该收起"
+    );
+    assert!(cx.debug_bounds("paper-grain").is_some(), "纸纹层没画出来");
+    assert!(
+        cx.debug_bounds("reading-page").is_some(),
+        "换纸不该离开阅读页"
+    );
+}
+
+// 换纸不属于路由：跳章之后还是同一张纸
+#[gpui::test]
+fn paper_survives_chapter_jumps(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+    let target = center_of(&mut cx, "reader-paper");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "paper-sepia");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(paper_of(&cx, handle), PaperKind::Sepia);
+
+    // 选完纸胶囊与面板都收了，重新叫出胶囊再开目录
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-directory");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let target = center_of(&mut cx, "chapter-2");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(
+        paper_of(&cx, handle),
+        PaperKind::Sepia,
+        "跳章把纸重置了，说明纸被当成路由参数"
+    );
+}
+
+// 点纸样面板外面能收起
+#[gpui::test]
+fn clicking_outside_the_picker_dismisses_it(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+    let target = center_of(&mut cx, "reader-paper");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("paper-picker").is_some());
+
+    let clear = center_of(&mut cx, "paper-picker-clear");
+    cx.simulate_click(clear, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("paper-picker").is_none(),
+        "点空白处没收起纸样面板"
+    );
+}
+
+// 退场要真播完才移除。这条不开 reduce_motion，走默认路径
+#[gpui::test]
+fn closing_the_directory_waits_for_the_animation(cx: &mut TestAppContext) {
+    let handle = cx.open_window(size(px(1280.), px(720.)), Root::new);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.run_until_parked();
+
+    // 书卡位置固定，热区铺满整个阅读区，都不受动画影响
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-directory");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("directory-scrim").is_some(), "目录没打开");
+
+    let scrim = center_of(&mut cx, "directory-scrim");
+    cx.simulate_click(scrim, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_some(),
+        "点遮罩应先进退场动画，不该立即消失"
+    );
+
+    cx.executor()
+        .advance_clock(Duration::from_millis(DirectoryView::CLOSE_MS + 40));
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("directory-scrim").is_none(),
+        "动画时长到了，浮层应该被移除"
+    );
+    assert!(cx.debug_bounds("reading-page").is_some(), "应仍在阅读页");
+}
+
+// (书, 章号, 段数)：验证"数据真的进了视图"，而不只是路由变了
+fn reading_state(
+    cx: &VisualTestContext,
+    handle: WindowHandle<Root>,
+) -> (Option<BookId>, u32, usize) {
+    cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        (view.book(), view.chapter(), view.paragraph_count())
+    })
+}
+
+fn toc_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+    cx.read(|app| {
+        let root = handle.read(app).expect("root is gone");
+        let Route::Reading { book, .. } = &root.route() else {
+            panic!("不在阅读页");
+        };
+        root.library().store().toc(book).len()
+    })
+}
+
+fn opening_directory_len(cx: &VisualTestContext, handle: WindowHandle<Root>) -> usize {
+    cx.read(|app| {
+        let root = handle.read(app).expect("root is gone");
+        root.overlays()
+            .directory
+            .entity()
+            .expect("目录没打开")
+            .read(app)
+            .entry_count()
+    })
+}
+
+// 书库列的是数据源里的书，不是写死的三本
+#[gpui::test]
+fn shelf_lists_every_book_from_the_store(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+
+    let expected = cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .library()
+            .entries()
+            .len()
+    });
+    assert_eq!(
+        cx.read(|app| handle
+            .read(app)
+            .expect("root is gone")
+            .shelf()
+            .read(app)
+            .book_count()),
+        expected,
+        "书库条数和数据源对不上"
+    );
+    assert!(cx.debug_bounds("book-1").is_some(), "第一张卡没画出来");
+    assert!(cx.debug_bounds("book-4").is_some(), "第四张卡没画出来");
+}
+
+// 进阅读页那一刻，正文就该是第 1 章的真文本
+#[gpui::test]
+fn reading_page_carries_the_first_chapter_text(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let (book, chapter, paragraphs) = reading_state(&cx, handle);
+    assert!(book.is_some(), "阅读页没拿到书");
+    assert_eq!(chapter, 1, "新开的书应停在第 1 章");
+    assert!(paragraphs >= 3, "正文没铺进来，只有 {paragraphs} 段");
+    assert!(
+        cx.debug_bounds("reading-column").is_some(),
+        "正文栏没画出来"
+    );
+}
+
+// 目录条数必须等于这本书的 toc，多一条就是还在用占位
+#[gpui::test]
+fn directory_lists_the_real_toc(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+
+    assert_eq!(
+        opening_directory_len(&cx, handle),
+        toc_len(&cx, handle),
+        "目录条数和 toc 对不上"
+    );
+    assert!(cx.debug_bounds("chapter-1").is_some(), "第 1 章不在目录里");
+}
+
+// 跳章换的是正文：章号变、段数变、栏还在
+#[gpui::test]
+fn jumping_a_chapter_swaps_the_text(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    open_reading_and_directory(&mut cx);
+
+    let before = reading_state(&cx, handle).2;
+
+    let target = center_of(&mut cx, "chapter-3");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let (_, chapter, after) = reading_state(&cx, handle);
+    assert_eq!(chapter, 3);
+    assert_ne!(after, before, "跳了章但正文没换");
+    assert!(cx.debug_bounds("reading-column").is_some(), "正文栏丢了");
+}
+
+// 正文占满宽度，只留内边距：不为不同窗口尺寸做栏宽适配
+#[gpui::test]
+fn the_column_fills_the_width_with_padding_only(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let page = cx.debug_bounds("reading-page").expect("阅读页没画出来");
+    let column = cx.debug_bounds("reading-column").expect("正文栏没画出来");
+    assert!(
+        (column.origin.x - px(40.)).abs() < px(1.),
+        "左边距不是 40（x = {}）",
+        column.origin.x
+    );
+    assert!(
+        (page.size.width - column.size.width - px(80.)).abs() < px(1.),
+        "正文栏没铺满：栏宽 {} / 窗口 {}",
+        column.size.width,
+        page.size.width
+    );
+}
+
+// 点中间热区出来的是两颗胶囊：上面放操作，下面放整本进度
+#[gpui::test]
+fn center_zone_opens_both_pills(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+
+    let top = cx.debug_bounds("reader-bar").expect("上面那颗没出来");
+    let bottom = cx
+        .debug_bounds("reader-bar-progress")
+        .expect("进度那颗没出来");
+    assert!(top.origin.y < bottom.origin.y, "进度胶囊应该在上面那颗下面");
+    assert!(
+        bottom.origin.y + bottom.size.height <= px(720.),
+        "进度胶囊掉到窗口外面了"
+    );
+}
+
+// 进度按字节算：章越往后越大，且章内翻页也会缓慢前进
+#[gpui::test]
+fn progress_tracks_bytes_not_chapters(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let book = first_book(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book.clone(), 1);
+    let first = reading_percent(&cx, handle);
+
+    jump_to_chapter(&mut cx, handle, book, 3);
+    let third = reading_percent(&cx, handle);
+    assert!(
+        third > first,
+        "第 3 章的进度该比第 1 章大：{first} -> {third}"
+    );
+    assert!(
+        (0.05..0.95).contains(&third),
+        "第 3 章不该落在两端，实际 {third}"
+    );
+}
+
+fn first_book(cx: &VisualTestContext, handle: WindowHandle<Root>) -> BookId {
+    cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .library()
+            .entries()
+            .first()
+            .expect("store has no books")
+            .id
+            .clone()
+    })
+}
+
+fn reading_percent(cx: &VisualTestContext, handle: WindowHandle<Root>) -> f32 {
+    cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .reading()
+            .read(app)
+            .progress_percent()
+    })
+}
+
+// (窗口顶部行号, 已量到的行数, 一屏行数, 顶部行首字节)
+fn view_pos(cx: &VisualTestContext, handle: WindowHandle<Root>) -> (usize, usize, usize, u32) {
+    cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        (
+            view.window().row_start,
+            view.row_count(),
+            view.window().row_count,
+            view.top_byte(),
+        )
+    })
+}
+
+// 左右热区翻页：右热区往后、左热区往前，到边界就停
+#[gpui::test]
+fn side_zones_turn_pages(cx: &mut TestAppContext) {
+    // 矮窗口让一屏只放两行，短章也能翻好几屏
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(200.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+
+    let (start, total, step, _) = view_pos(&cx, handle);
+    assert_eq!(start, 0, "进章应从第一行开始");
+    assert!(total > step * 2, "这一章只量到 {total} 行，测不出翻页");
+
+    let right = center_of(&mut cx, "zone-right");
+    cx.simulate_click(right, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(view_pos(&cx, handle).0, step, "点右热区没往下走一屏");
+    // 热区必须 occlude：否则同一次 mouse_down 会连中间热区一起触发，顺手把胶囊叫出来
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "点边侧热区不该弹出胶囊"
+    );
+
+    let left = center_of(&mut cx, "zone-left");
+    cx.simulate_click(left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(view_pos(&cx, handle).0, 0, "点左热区没翻回上一屏");
+}
+
+// 找一个足够长的一章：短章一翻页就换章，测不出"章内翻页"本身
+fn longest_chapter(cx: &VisualTestContext, handle: WindowHandle<Root>) -> (BookId, u32) {
+    cx.read(|app| {
+        let root = handle.read(app).expect("root is gone");
+        let book = root.library().entries()[3].id.clone();
+        let toc = root.library().store().toc(&book);
+        let mut best = (1u32, 0usize);
+        for entry in toc {
+            let number = entry.number;
+            if let Some(chapter) = root.library().store().chapter(&book, number) {
+                let len = (chapter.body.end - chapter.body.start) as usize;
+                if len > best.1 {
+                    best = (number, len);
+                }
+            }
+        }
+        (book, best.0)
+    })
+}
+
+// 直接改路由，省掉"点卡片 → 点目录"两步
+fn jump_to_chapter(
+    cx: &mut VisualTestContext,
+    handle: WindowHandle<Root>,
+    book: BookId,
+    chapter: u32,
+) {
+    handle
+        .update(&mut cx.cx, |root, window, cx| {
+            root.replace(Route::Reading { book, chapter }, cx);
+            // 真机上"进阅读页"是由点击触发的，会顺手把焦点收到 Root；测试里要自己补
+            window.focus(root.focus_handle(), cx);
+        })
+        .ok();
+    cx.run_until_parked();
+}
+
+// 换章要回到第一屏：行号是"这一章的第几行"，不能跨章沿用
+#[gpui::test]
+fn changing_chapter_resets_the_window(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(200.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book.clone(), chapter);
+
+    let right = center_of(&mut cx, "zone-right");
+    cx.simulate_click(right, Modifiers::none());
+    cx.run_until_parked();
+    assert!(view_pos(&cx, handle).0 > 0, "没翻页，后面的断言没意义");
+
+    jump_to_chapter(&mut cx, handle, book, 1);
+
+    assert_eq!(view_pos(&cx, handle).0, 0, "换章后行号没归零");
+}
+
+// 页边界要落在"上内边距 + 整行"处：裁早了少一行，裁晚了会漏到页外
+#[gpui::test]
+fn the_page_is_clipped_at_its_bottom_padding(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let body = cx.debug_bounds("zone-center").expect("正文区没画出来");
+    let clip = cx.debug_bounds("reading-clip").expect("页边界容器没画出来");
+    // 裁切框从正文区顶部下移了上内边距，所以要量它的下边缘
+    let clip_bottom =
+        f32::from(clip.origin.y) - f32::from(body.origin.y) + f32::from(clip.size.height);
+    let expected = cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .reading()
+            .read(app)
+            .page_height()
+    });
+    assert!(
+        clip_bottom <= f32::from(body.size.height) + 1.,
+        "页下边缘 {clip_bottom} 超过了正文区 {}",
+        f32::from(body.size.height)
+    );
+    assert!(
+        (clip_bottom - expected).abs() < 1.,
+        "页下边缘 {clip_bottom} 该正好等于 上内边距 + 整行 {expected}"
+    );
+}
+
+// 段落的真实几何必须等于它在行表里的位置：段高按行数算，段间留白算一行。
+// 少算一行，画面就会比模型往上跑，最后一整行被裁掉（曾经就是这么出 bug 的）
+#[gpui::test]
+fn paragraph_geometry_matches_the_row_table(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let clip = cx.debug_bounds("reading-clip").expect("页边界容器没画出来");
+    let (line_px, row_start, rows, starts) = cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        let starts = (0..view.paragraph_count())
+            .map(|index| view.paragraph_start(index))
+            .collect::<Vec<_>>();
+        (
+            view.line_px(),
+            view.window().row_start,
+            view.row_bytes().to_vec(),
+            starts,
+        )
+    });
+
+    let clip_top = f32::from(clip.origin.y);
+    let mut checked = 0;
+    for (index, start) in starts.iter().enumerate() {
+        let Some(row) = rows.iter().position(|byte| byte == start) else {
+            // 这一屏还没量到它
+            break;
+        };
+        let next = starts
+            .iter()
+            .skip(index + 1)
+            .find_map(|byte| rows.iter().position(|row| row == byte))
+            .unwrap_or(rows.len());
+
+        let selector: &'static str = Box::leak(format!("para-{index}").into_boxed_str());
+        let bounds = cx.debug_bounds(selector).expect("段落没画出来");
+        let top = f32::from(bounds.origin.y) - clip_top;
+        let expected_top = (row as f32 - row_start as f32) * line_px;
+        assert!(
+            (top - expected_top).abs() < 1.,
+            "第 {index} 段顶部在 {top}，行表算出来是 {expected_top}"
+        );
+        let height = f32::from(bounds.size.height);
+        let expected_height = (next - row) as f32 * line_px;
+        assert!(
+            (height - expected_height).abs() < 1.,
+            "第 {index} 段高 {height}，行表算出来是 {expected_height}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 3, "只核对了 {checked} 段，测不出几何错位");
+}
+
+// 浮层关掉之后，焦点不能留在一个已经不存在的元素上：
+// 那样键盘事件会落到窗口根节点，翻页快捷键就"有时"失灵
+#[gpui::test]
+fn shortcuts_survive_an_overlay_closing(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(200.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+    let (start, _, step, _) = view_pos(&cx, handle);
+
+    // 胶囊 → 字号浮层：浮层会主动把焦点抢过去
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-font");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("font-picker").is_some(), "字号浮层没打开");
+
+    // 点遮罩左上角关掉它，等退场动画走完，浮层真被移除
+    let clear = cx.debug_bounds("font-picker-clear").expect("遮罩没画出来");
+    cx.simulate_click(
+        gpui::point(clear.origin.x + px(6.), clear.origin.y + px(6.)),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(Duration::from_millis(FontSizePicker::CLOSE_MS + 40));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("font-picker").is_none(), "字号浮层没被移除");
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        view_pos(&cx, handle).0,
+        start + step,
+        "浮层关掉之后快捷键就翻不动了"
+    );
+}
+
+// 键盘翻页：左右方向键与 A/D 都要能用，且不能在书库页瞎翻
+#[gpui::test]
+fn keyboard_keys_turn_pages(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(200.)));
+
+    // 书库页按键不该有任何反应
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("shelf-page").is_some(),
+        "书库页被按键带走了"
+    );
+
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+    let (start, total, step, _) = view_pos(&cx, handle);
+    assert!(total > step * 2, "这一章不够长，测不出按键翻页");
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(view_pos(&cx, handle).0, start + step, "方向键右没翻页");
+
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    assert_eq!(view_pos(&cx, handle).0, start + step * 2, "D 没翻页");
+
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(view_pos(&cx, handle).0, start + step, "方向键左没翻回去");
+
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    assert_eq!(view_pos(&cx, handle).0, start, "A 没翻回去");
+
+    // 按键翻页也不该顺手弹出胶囊
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "按键翻页不该弹出胶囊"
+    );
+}
+
+// 翻到章末再往后：进下一章的第一屏，历史栈不增长（返回仍回书库）
+#[gpui::test]
+fn the_last_screen_leads_into_the_next_chapter(cx: &mut TestAppContext) {
+    // 矮窗口（200 高）里书库的卡片会被裁掉，点不到，所以直接开第一本书
+    let (handle, mut cx) = open_first_book(cx, size(px(1280.), px(200.)));
+
+    // 一路往后翻，直到换章（矮窗口一屏两行，章一长就要翻很多次）
+    let mut guard = 0;
+    loop {
+        let right = center_of(&mut cx, "zone-right");
+        cx.simulate_click(right, Modifiers::none());
+        cx.run_until_parked();
+        guard += 1;
+        let chapter_number = match snapshot(&cx, handle).0 {
+            Route::Reading { chapter, .. } => chapter,
+            Route::Shelf => panic!("翻页翻回书库了"),
+        };
+        if chapter_number == 2 {
+            break;
+        }
+        assert!(guard < 500, "翻了 {guard} 次还没换章");
+    }
+
+    let (start, _, _, top) = view_pos(&cx, handle);
+    assert_eq!(start, 0, "进下一章应从第一行开始");
+    // 章内第 0 字节可能不是第 0 个字符（正文开头常有空行），所以比的是"第一行的行首"
+    let first_row = cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        view.row_bytes().first().copied().unwrap_or(0)
+    });
+    assert_eq!(top, first_row, "进下一章顶部应是章内第一行的行首");
+    assert_eq!(
+        history_len(&cx, handle),
+        2,
+        "翻页换章不该往历史里压新的一项"
+    );
+}
+
+// 在章首往回翻：进上一章的最后一屏（底对齐），而不是上一章开头
+#[gpui::test]
+fn going_back_lands_on_the_last_screen_of_the_previous_chapter(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_first_book(cx, size(px(1280.), px(200.)));
+
+    // 先翻到第 2 章
+    loop {
+        let right = center_of(&mut cx, "zone-right");
+        cx.simulate_click(right, Modifiers::none());
+        cx.run_until_parked();
+        if matches!(snapshot(&cx, handle).0, Route::Reading { chapter: 2, .. }) {
+            break;
+        }
+    }
+
+    let left = center_of(&mut cx, "zone-left");
+    cx.simulate_click(left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        matches!(snapshot(&cx, handle).0, Route::Reading { chapter: 1, .. }),
+        "章首往回翻没回到上一章"
+    );
+    let (start, total, step, top) = view_pos(&cx, handle);
+    assert!(top > 0, "回到上一章应落在末尾，而不是第 0 字节");
+    // 落点必须是"顺读时的最后一屏"：按同一套步进取整，
+    // 这样末尾那几行留白的短页也能原样回来（A → B → A 画面一致）
+    let expected = total.saturating_sub(1) / step * step;
+    assert_eq!(
+        start, expected,
+        "上一章没落在最后一屏：start={start}, total={total}, step={step}"
+    );
+}
+
+// 章末短页要能原样回来：末尾只有几行、其余留白，翻过去再翻回来还是同一屏
+#[gpui::test]
+fn a_short_tail_page_survives_the_round_trip(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(300.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+
+    let (_, total, step, _) = view_pos(&cx, handle);
+    assert!(step >= 2, "一屏只有 {step} 行，测不出尾页");
+    assert!(total > step, "这一章还不够一屏，没有尾页");
+    assert_ne!(
+        total % step,
+        0,
+        "这一章正好整除，没有短尾页（{total} % {step}）"
+    );
+
+    // 一路往后翻进下一章，记下上一章最后那一屏
+    let mut guard = 0;
+    loop {
+        let right = center_of(&mut cx, "zone-right");
+        cx.simulate_click(right, Modifiers::none());
+        cx.run_until_parked();
+        guard += 1;
+        let now = snapshot(&cx, handle).0;
+        assert!(matches!(now, Route::Reading { .. }), "翻页翻回书库了");
+        if matches!(now, Route::Reading { chapter: c, .. } if c != chapter) {
+            break;
+        }
+        assert!(guard < 30, "翻了 {guard} 次还没换章");
+    }
+
+    let left = center_of(&mut cx, "zone-left");
+    cx.simulate_click(left, Modifiers::none());
+    cx.run_until_parked();
+
+    let (start, total, step, _) = view_pos(&cx, handle);
+    let expected = total.saturating_sub(1) / step * step;
+    assert_eq!(
+        start, expected,
+        "回程没落在同一屏：start={start}, expected={expected}"
+    );
+    // 尾页只有几行：窗口起点之后的行数应当少于整屏（除非正好整除）
+    assert!(
+        total - start <= step,
+        "尾页本该只剩几行，实际 start={start}, total={total}"
+    );
+}
+
+fn font_size_of(cx: &VisualTestContext, handle: WindowHandle<Root>) -> f32 {
+    cx.read(|app| {
+        handle
+            .read(app)
+            .expect("root is gone")
+            .reading()
+            .read(app)
+            .font_size()
+    })
+}
+
+// 胶囊里的"字号"打开滑杆面板，并把胶囊让开
+#[gpui::test]
+fn bar_font_button_opens_the_picker(cx: &mut TestAppContext) {
+    let (_handle, mut cx) = open_app(cx);
+    open_reading_and_bar(&mut cx);
+
+    let target = center_of(&mut cx, "reader-font");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("font-picker").is_some(),
+        "点字号没开滑杆面板"
+    );
+    assert!(cx.debug_bounds("font-slider").is_some(), "滑杆没画出来");
+    assert!(cx.debug_bounds("font-value").is_some(), "字号数值没画出来");
+    assert!(
+        cx.debug_bounds("reader-bar").is_none(),
+        "开字号面板时胶囊该让位"
+    );
+}
+
+// 拖到滑杆最右边：字号拉到上限，正文跟着重排（行数变多），面板不关
+#[gpui::test]
+fn dragging_the_slider_changes_the_font_size(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(420.)));
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let first_row_bytes = cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        let rows = view.row_bytes();
+        rows.get(1).copied().unwrap_or(0)
+    });
+    assert_eq!(font_size_of(&cx, handle), FONT_SIZE_DEFAULT, "默认字号不对");
+
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-font");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let slider = cx.debug_bounds("font-slider").expect("滑杆没画出来");
+    let far_right = gpui::point(
+        slider.origin.x + slider.size.width - px(2.),
+        slider.origin.y + slider.size.height / 2.,
+    );
+    cx.simulate_click(far_right, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(font_size_of(&cx, handle), 28., "拖到最右应该是最大字号");
+    // 一行能装的字节变少，就说明整章按新字号重排了
+    let row_bytes = cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        view.row_bytes().to_vec()
+    });
+    assert!(
+        row_bytes.len() > 1 && row_bytes[1] < first_row_bytes,
+        "字号变大后每行该变短（重排没发生）：首行 {first_row_bytes} -> {}",
+        row_bytes.get(1).copied().unwrap_or(0)
+    );
+    assert!(
+        cx.debug_bounds("font-picker").is_some(),
+        "调字号时面板不该自动关"
+    );
+}
+
+// 改字号要保住"正在读的那一行"：锚点是窗口顶部行首，重排后顶部字节不能变
+#[gpui::test]
+fn changing_the_font_keeps_the_top_line(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(200.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+
+    // 先翻两屏，让顶部字节离开章首，否则"保位"和"回章首"分不出来
+    for _ in 0..2 {
+        let right = center_of(&mut cx, "zone-right");
+        cx.simulate_click(right, Modifiers::none());
+        cx.run_until_parked();
+    }
+    let top_before = view_pos(&cx, handle).3;
+    assert!(top_before > 0, "没翻走，测不出保位");
+
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-font");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let slider = cx.debug_bounds("font-slider").expect("滑杆没画出来");
+    cx.simulate_click(
+        gpui::point(
+            slider.origin.x + slider.size.width - px(2.),
+            slider.origin.y + slider.size.height / 2.,
+        ),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    assert_eq!(font_size_of(&cx, handle), 28., "字号没改成");
+    let (start, _, _, top) = view_pos(&cx, handle);
+    // 新字号下整页起点只能落在行首，所以要求"老的首行仍在这一页的第一行里"
+    let next_top = cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        view.row_bytes().get(start + 1).copied().unwrap_or(u32::MAX)
+    });
+    assert!(
+        top <= top_before && top_before < next_top,
+        "改字号后那一行被挤出了页面：{top_before} 不在 [{top}, {next_top})"
+    );
+    assert!(start > 0, "改字号后行号被归零了，等于回到章首");
+}
+
+// 拖动过程里不重排：只在停手（120ms）之后才提交，否则每一像素都重排一次整章
+#[gpui::test]
+fn font_size_is_throttled_while_dragging(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app(cx);
+    let target = center_of(&mut cx, "book-1");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let target = center_of(&mut cx, "zone-center");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+    let target = center_of(&mut cx, "reader-font");
+    cx.simulate_click(target, Modifiers::none());
+    cx.run_until_parked();
+
+    let slider = cx.debug_bounds("font-slider").expect("滑杆没画出来");
+    let start = gpui::point(
+        slider.origin.x + px(4.),
+        slider.origin.y + slider.size.height / 2.,
+    );
+    let far_right = gpui::point(
+        slider.origin.x + slider.size.width - px(2.),
+        slider.origin.y + slider.size.height / 2.,
+    );
+
+    // 按住并拖到最右，但不松手：这时正文还不该重排
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(far_right, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        font_size_of(&cx, handle),
+        FONT_SIZE_DEFAULT,
+        "拖动过程中就重排了（节流没生效）"
+    );
+
+    // 停手 120ms 之后才提交
+    cx.executor().advance_clock(Duration::from_millis(
+        feature::font_size_picker::COMMIT_DELAY_MS + 40,
+    ));
+    cx.run_until_parked();
+    assert_eq!(font_size_of(&cx, handle), 28., "停手后没提交字号");
+}
+
+// 窗口缩放不经过任何状态变更：必须靠 bounds 观察者把行表作废、以顶部行首重排
+#[gpui::test]
+fn resizing_the_window_reflows_and_keeps_the_top_line(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(420.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+
+    // 先翻一屏，让顶部离开章首
+    let right = center_of(&mut cx, "zone-right");
+    cx.simulate_click(right, Modifiers::none());
+    cx.run_until_parked();
+    let (_, total_before, _, top_before) = view_pos(&cx, handle);
+    let clip_before = cx
+        .debug_bounds("reading-clip")
+        .expect("页边界没画")
+        .size
+        .height;
+    assert!(top_before > 0, "没翻走，测不出保位");
+
+    // 缩窄变矮：行宽和每屏行数都该跟着变
+    cx.simulate_resize(size(px(900.), px(300.)));
+    cx.run_until_parked();
+
+    let clip_after = cx
+        .debug_bounds("reading-clip")
+        .expect("页边界没画")
+        .size
+        .height;
+    assert!(
+        clip_after < clip_before,
+        "窗口变矮后页边界没跟着缩：{clip_before} -> {clip_after}"
+    );
+    let (start_after, total_after, step_after, top_after) = view_pos(&cx, handle);
+    assert_ne!(
+        (total_after, step_after),
+        (total_before, 0),
+        "行表没按新宽度重排"
+    );
+    // 顶部仍是"那一行"：新行表里包含旧顶部字节的那一行
+    let next_top = cx.read(|app| {
+        let view = handle.read(app).expect("root is gone").reading().read(app);
+        view.row_bytes()
+            .get(start_after + 1)
+            .copied()
+            .unwrap_or(u32::MAX)
+    });
+    assert!(
+        top_after <= top_before && top_before < next_top,
+        "缩放后那一行被挤掉了：{top_before} 不在 [{top_after}, {next_top})"
+    );
+}
+
+// 胶囊开着时翻页，进度必须实时跟着走（gpui 没有数据绑定，得显式推）
+#[gpui::test]
+fn the_progress_pill_follows_page_turns(cx: &mut TestAppContext) {
+    let (handle, mut cx) = open_app_sized(cx, size(px(1280.), px(300.)));
+    let (book, chapter) = longest_chapter(&cx, handle);
+    jump_to_chapter(&mut cx, handle, book, chapter);
+
+    let center = center_of(&mut cx, "zone-center");
+    cx.simulate_click(center, Modifiers::none());
+    cx.run_until_parked();
+    let before = bar_percent(&cx, handle);
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    let after = bar_percent(&cx, handle);
+    assert!(after > before, "翻页后胶囊的进度没变：{before} -> {after}");
+    assert!(
+        cx.debug_bounds("reader-bar-progress").is_some(),
+        "胶囊被关掉了"
+    );
+}
+
+fn bar_percent(cx: &VisualTestContext, handle: WindowHandle<Root>) -> f32 {
+    cx.read(|app| {
+        let root = handle.read(app).expect("root is gone");
+        let bar = root.overlays().bar.entity().expect("capsule is not open");
+        bar.read(app).percent()
+    })
+}

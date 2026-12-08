@@ -11,14 +11,30 @@ pub struct BookEntry {
     pub bytes: u64,
 }
 
+// 目录里的一行。标题缺省时由界面回落成"第 N 章"，数据层不替它编
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    pub number: u32,
+    pub title: Option<String>,
+}
+
 // 客户端的唯一数据入口。视图只跟这个 trait 打交道，
-// 所以 mock、内存索引、真实 txt 解析器可以互相替换
+// 所以 mock、内存索引、真实 txt 解析器可以互相替换。
 //
+// 方法都收 `&BookId`：书号是字符串，不该为了查一次而复制一遍。
 // `text` 返回 `Arc<str>` 而不是 `String`：全文只有一份，
-// 书库、目录、阅读页拿到的是同一个分配，`Chapter.body` 在它上面切片，零拷贝
+// 书库、目录、阅读页拿到的是同一个分配，`Chapter.body` 在它上面切片，零拷贝。
+//
+// 这是导入与落盘的接缝：真实实现要做的（选文件、探测编码、写索引、缓存行表）
+// 全部藏在 trait 背后，界面层看不到，也不需要改。
 pub trait LibraryStore {
-    fn books(&self) -> Vec<BookEntry>;
-    fn toc(&self, book: BookId) -> Option<Vec<(u32, Option<String>)>>;
-    fn chapter(&self, book: BookId, number: u32) -> Option<Chapter>;
-    fn text(&self, book: BookId) -> Option<Arc<str>>;
+    fn list(&self) -> Vec<BookEntry>;
+    fn toc(&self, book: &BookId) -> Vec<TocEntry>;
+    fn chapter(&self, book: &BookId, number: u32) -> Option<Chapter>;
+    fn text(&self, book: &BookId) -> Option<Arc<str>>;
+
+    // 一本书的账目，找不到就没有。默认实现省得每个调用点都自己找
+    fn entry(&self, book: &BookId) -> Option<BookEntry> {
+        self.list().into_iter().find(|entry| &entry.id == book)
+    }
 }

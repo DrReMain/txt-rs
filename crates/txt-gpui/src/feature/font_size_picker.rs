@@ -1,24 +1,21 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Window, div, prelude::*, px,
+    App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Window, div, prelude::*, px,
 };
 
 use crate::assets::FONT_FAMILY;
-use crate::feature::reading::{FONT_SIZE_MAX, FONT_SIZE_MIN};
 use crate::theme::{self, tokens};
+use crate::ui::motion::{self, Phase, Slide};
 use crate::ui::overlay::OverlayView;
+use crate::ui::panel;
 
-const OPEN_MS: u64 = 180;
-// 面板落在原来的胶囊位置上方，别和内容抢正中
-const BAR_CLEARANCE: f32 = 62.;
+use super::reading::{FONT_SIZE_MAX, FONT_SIZE_MIN};
 
-// 拖动节流：停下这么久才真正重排，否则每一像素都重排一次整章
+// 拖动时的节流：每像素都重排整章会把拖动变成幻灯片，松手则立即提交
 pub const COMMIT_DELAY_MS: u64 = 120;
 
-// 面板尺寸写死，是为了能把"鼠标 x → 字号"换算成纯算术：
-// 面板在内容区水平居中，轨道左边界 = (内容宽 - 面板宽) / 2 + 内边距
 const PANEL_W: f32 = 400.;
 const PANEL_PAD: f32 = 20.;
 const VALUE_W: f32 = 56.;
@@ -26,23 +23,24 @@ const GAP: f32 = 18.;
 const TRACK_W: f32 = PANEL_W - 2. * PANEL_PAD - VALUE_W - GAP;
 const TRACK_H: f32 = 24.;
 const KNOB: f32 = 14.;
+// 面板与胶囊的高度差：字号面板要落在胶囊上方，不能叠在一起
+const BAR_CLEARANCE: f32 = 62.;
 
 pub enum FontSizeEvent {
     Set(f32),
 }
 
-// 字号面板：左边一条可拖的滑杆，右边是当前字号。
-// 拖动只改数字与滑块位置，**不立刻重排正文**——节流到停手或松开才发出去
+// 字号面板：左滑杆右数值。滑杆的值域就是阅读页的字号档位，
+// 面板只负责"报一个整数"，真正会不会重排由 Root 决定
 pub struct FontSizePicker {
     size: f32,
-    // 待提交的字号：拖动中先攒着，到点或松手才 emit
-    pending: Option<f32>,
-    // 每次拖动都换一个代号，旧的计时器到点发现代号变了就作废
-    generation: u64,
-    // 轨道左边界（窗口坐标）与宽度，渲染时按当前内容宽度算好
-    track_left: f32,
     focus: FocusHandle,
     closing: bool,
+    // 节流：先记待提交值，120ms 后提交一次；松手立即提交
+    pending: Option<f32>,
+    generation: u64,
+    // 轨道左端的窗口坐标。指针给的是窗口坐标，要减掉它才知道拖到哪了
+    track_left: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl EventEmitter<FontSizeEvent> for FontSizePicker {}
@@ -57,65 +55,48 @@ impl Focusable for FontSizePicker {
 impl FontSizePicker {
     pub fn new(size: f32, cx: &mut Context<Self>) -> Self {
         Self {
-            size: size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX),
-            pending: None,
-            generation: 0,
-            track_left: 0.,
+            size,
             focus: cx.focus_handle(),
             closing: false,
+            pending: None,
+            generation: 0,
+            track_left: Default::default(),
         }
     }
 
-    fn animation(&self) -> (Animation, bool) {
-        if self.closing {
-            (
-                Animation::new(Duration::from_millis(Self::CLOSE_MS)).with_easing(gpui::quadratic),
-                true,
-            )
-        } else {
-            (
-                Animation::new(Duration::from_millis(OPEN_MS)).with_easing(gpui::ease_in_out),
-                false,
-            )
-        }
+    #[cfg(test)]
+    pub fn size(&self) -> f32 {
+        self.size
     }
 
-    fn ratio(&self) -> f32 {
-        let span = FONT_SIZE_MAX - FONT_SIZE_MIN;
-        if span <= 0. {
-            0.
-        } else {
-            ((self.size - FONT_SIZE_MIN) / span).clamp(0., 1.)
-        }
+    // 指针位置 → 字号。夹在档位端点内再取整
+    fn size_at(&self, x: f32) -> f32 {
+        let left = self.track_left.get();
+        let ratio = ((x - left) / TRACK_W).clamp(0., 1.);
+        (FONT_SIZE_MIN + ratio * (FONT_SIZE_MAX - FONT_SIZE_MIN)).round()
     }
 
-    // 鼠标 x 落在轨道的哪一格。拖到轨道外面就贴边，不追出去
-    fn size_at(&mut self, x: f32, cx: &mut Context<Self>) {
-        let ratio = ((x - self.track_left) / TRACK_W).clamp(0., 1.);
-        let raw = FONT_SIZE_MIN + ratio * (FONT_SIZE_MAX - FONT_SIZE_MIN);
-        // 整数档位：0.5 的手感太黏，每格 1px 已经够细
-        let next = raw.round().clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
-        if (next - self.size).abs() < f32::EPSILON {
+    fn request(&mut self, size: f32, cx: &mut Context<Self>) {
+        if (size - self.size).abs() < f32::EPSILON {
             return;
         }
-        // 只更新显示；真正重排等 tick / 松手
-        self.size = next;
-        self.pending = Some(next);
-        self.schedule_commit(cx);
-        cx.notify();
-    }
-
-    // 拖动中不断重置计时器：只有"停手 120ms"才提交。代数比对让旧计时器自动作废
-    fn schedule_commit(&mut self, cx: &mut Context<Self>) {
+        self.size = size;
+        self.pending = Some(size);
         self.generation += 1;
         let generation = self.generation;
+        cx.notify();
+
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(COMMIT_DELAY_MS))
                 .await;
             this.update(cx, |this, cx| {
-                if this.generation == generation {
-                    this.commit(cx);
+                // 期间又拖过：这次定时器作废，让最后一次来提交
+                if this.generation != generation {
+                    return;
+                }
+                if let Some(size) = this.pending.take() {
+                    cx.emit(FontSizeEvent::Set(size));
                 }
             })
             .ok();
@@ -123,7 +104,9 @@ impl FontSizePicker {
         .detach();
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
+    // 松手立刻提交，不等节流窗口
+    fn commit_now(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
         if let Some(size) = self.pending.take() {
             cx.emit(FontSizeEvent::Set(size));
         }
@@ -138,6 +121,7 @@ impl OverlayView for FontSizePicker {
             return;
         }
         self.closing = true;
+        cx.emit(FontSizeEvent::Set(self.size));
         cx.notify();
     }
 
@@ -147,91 +131,112 @@ impl OverlayView for FontSizePicker {
 }
 
 impl Render for FontSizePicker {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::shell();
-        let (anim, reversed) = self.animation();
-        let anim_id = if reversed {
-            "font-picker-out"
+        let phase = if self.closing {
+            Phase::Closing
         } else {
-            "font-picker-in"
+            Phase::Opening
         };
-        let progress = move |delta: f32| if reversed { 1. - delta } else { delta };
-        let panel_progress = progress;
-        let clear_progress = progress;
+        let anim = motion::animation::<Self>(phase);
+        let knob_x = (self.size - FONT_SIZE_MIN) / (FONT_SIZE_MAX - FONT_SIZE_MIN) * TRACK_W;
+        let track_left = self.track_left.clone();
         let interactive = !self.closing;
-
-        // 轨道几何按当前内容宽度先算好，事件回调里直接读，不再回调里猜布局
-        let content_w = f32::from(window.viewport_size().width);
-        self.track_left = (content_w - PANEL_W) / 2. + PANEL_PAD;
-        let ratio = self.ratio();
-
-        let mut clear = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .debug_selector(|| "font-picker-clear".into());
-        if interactive {
-            // 与胶囊、纸样同一条约定：退场时不 occlude，把点击让给下面的东西
-            clear = clear.occlude().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _ev, _window, cx| cx.emit(DismissEvent)),
-            );
-        }
 
         let track = div()
             .id("font-slider")
             .debug_selector(|| "font-slider".into())
-            .w(px(TRACK_W))
-            .h(px(TRACK_H))
+            .occlude()
             .relative()
-            .flex()
-            .items_center()
+            .h(px(TRACK_H))
+            .w(px(TRACK_W))
+            .flex_none()
             .cursor_pointer()
             .child(
                 div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded(px(2.))
-                    .bg(theme.text_muted.opacity(0.3)),
-            )
-            .child(
-                // 已选部分：一眼看出"现在到哪了"
-                div()
                     .absolute()
+                    .top(px((TRACK_H - 4.) / 2.))
                     .left_0()
                     .h(px(4.))
-                    .w(px(TRACK_W * ratio))
+                    .w_full()
+                    .rounded(px(2.))
+                    .bg(theme.text_muted.opacity(0.28)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px((TRACK_H - 4.) / 2.))
+                    .left_0()
+                    .h(px(4.))
+                    .w(px(knob_x))
                     .rounded(px(2.))
                     .bg(theme.accent),
             )
             .child(
                 div()
                     .absolute()
-                    .left(px((TRACK_W - KNOB) * ratio))
-                    .w(px(KNOB))
-                    .h(px(KNOB))
+                    .top(px((TRACK_H - KNOB) / 2.))
+                    .left(px(knob_x - KNOB / 2.))
+                    .size(px(KNOB))
                     .rounded(px(KNOB / 2.))
-                    .bg(theme.text),
+                    .bg(theme.accent),
+            );
+
+        let track = if interactive {
+            track
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                        let size = this.size_at(f32::from(ev.position.x));
+                        this.request(size, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                    if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                        let size = this.size_at(f32::from(ev.position.x));
+                        this.request(size, cx);
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                        this.commit_now(cx);
+                    }),
+                )
+        } else {
+            track
+        };
+
+        let panel = panel::floating_panel("font-picker", &self.focus, cx)
+            .w(px(PANEL_W))
+            .p(px(PANEL_PAD))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(GAP))
+            .font_family(FONT_FAMILY)
+            // 量轨道的左端：指针给的是窗口坐标，不减去它就算不出拖到哪了。
+            // on_children_prepainted 只在裸 Div 上有，所以轨道外面再包一层
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(TRACK_H))
+                    .w(px(TRACK_W))
+                    .on_children_prepainted(move |bounds, _window, _cx| {
+                        if let Some(bounds) = bounds.first() {
+                            track_left.set(f32::from(bounds.origin.x));
+                        }
+                    })
+                    .child(track),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                    this.size_at(f32::from(ev.position.x), cx);
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
-                // 只在按住左键时跟随：单纯划过不该改字号
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    this.size_at(f32::from(ev.position.x), cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _window, cx| {
-                    // 松手立刻提交，不等节流
-                    this.commit(cx);
-                }),
+            .child(
+                div()
+                    .debug_selector(|| "font-value".into())
+                    .w(px(VALUE_W))
+                    .text_center()
+                    .text_lg()
+                    .text_color(theme.text)
+                    .child(format!("{:.0}", self.size)),
             );
 
         div()
@@ -239,11 +244,12 @@ impl Render for FontSizePicker {
             .top_0()
             .left_0()
             .size_full()
-            .child(
-                clear.with_animation(anim_id, anim.clone(), move |el, delta| {
-                    el.opacity(clear_progress(delta))
-                }),
-            )
+            .child(motion::fade(
+                panel::scrim("font-picker-clear", interactive, cx),
+                "font-picker-fade",
+                anim.clone(),
+                phase,
+            ))
             .child(
                 div()
                     .absolute()
@@ -253,51 +259,14 @@ impl Render for FontSizePicker {
                     .flex()
                     .justify_center()
                     .pb(px(tokens::S9 + BAR_CLEARANCE))
-                    .child(
-                        div()
-                            .id("font-picker")
-                            .debug_selector(|| "font-picker".into())
-                            .occlude()
-                            .w(px(PANEL_W))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(GAP))
-                            .p(px(PANEL_PAD))
-                            .rounded(px(tokens::R_LG))
-                            .bg(theme.surface)
-                            .border(px(1.))
-                            .border_color(theme.border)
-                            .shadow(vec![gpui::BoxShadow {
-                                color: gpui::rgba(0x000000e6).into(),
-                                offset: gpui::point(px(0.), px(8.)),
-                                blur_radius: px(28.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
-                            .track_focus(&self.focus)
-                            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, _window, cx| {
-                                if ev.keystroke.key == "escape" {
-                                    cx.emit(DismissEvent);
-                                }
-                            }))
-                            .child(track)
-                            .child(
-                                div()
-                                    .w(px(VALUE_W))
-                                    .flex_none()
-                                    .text_right()
-                                    .text_lg()
-                                    .text_color(theme.text)
-                                    .debug_selector(|| "font-value".into())
-                                    .child(format!("{:.0}", self.size)),
-                            )
-                            .with_animation(anim_id, anim, move |el, delta| {
-                                let t = panel_progress(delta);
-                                el.opacity(t).mb(px(-12. * (1. - t)))
-                            }),
-                    ),
+                    .child(motion::fade_slide(
+                        panel,
+                        "font-picker-slide",
+                        anim,
+                        phase,
+                        Slide::Up,
+                        tokens::S7,
+                    )),
             )
-            .font_family(FONT_FAMILY)
     }
 }

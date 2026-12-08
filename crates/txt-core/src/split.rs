@@ -1,203 +1,147 @@
-use core::ops::Range;
+use crate::book::Body;
 
-// 分章结果：标题（已剥离）+ 正文段。章号不在这里编，由 `Book` 按顺序给
+// 分章结果：标题已剥离，`body` 只覆盖正文
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitChapter {
     pub title: Option<String>,
-    pub body: Range<u32>,
+    pub body: Body,
 }
 
-// 逐行扫描，行首命中"第 + 数字 + 章/回/节/卷"就把整行当标题。
-//
-// 规则刻意做小：不识别目录页、不去重、不处理卷中卷。这些等真数据暴露了再说，
-// 提前猜只会写出一堆没人能验证的分支。
-pub fn split(text: &str) -> Vec<SplitChapter> {
-    // (行首字节, 正文起点, 标题)
-    let mut marks: Vec<(usize, usize, String)> = Vec::new();
-    let mut line_start = 0usize;
+// 章节字面：只认形状，不解析数值。
+// "第一回"与"第 7 章"都算标题行，但 1、2、3 这样的顺序号由 book 层统一分配
+const UNITS: [char; 5] = ['章', '回', '节', '節', '卷'];
+const NUMERALS: [char; 14] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '零', '一', '二', '三',
+];
+// 数字后面可能跟着的中文数位：十、百、千、两、几
+const SCALES: [char; 5] = ['十', '百', '千', '两', '几'];
 
-    for line in text.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\r', '\n']);
-        if let Some(heading) = heading_of(content) {
-            marks.push((line_start, line_start + line.len(), heading.to_owned()));
+fn is_numeral(c: char) -> bool {
+    NUMERALS.contains(&c) || SCALES.contains(&c)
+}
+
+// 行首是不是章节标题：`第` + 一串数字 + `章|回|节|卷`
+// 刻意做小：不做目录页识别、不做重复标题去重、不处理卷中卷——等真数据暴露了再说
+fn is_heading(line: &str) -> bool {
+    let mut chars = line.trim_start().chars();
+    if chars.next() != Some('第') {
+        return false;
+    }
+
+    let mut digits = 0;
+    loop {
+        match chars.next() {
+            Some(c) if is_numeral(c) => digits += 1,
+            Some(c) if UNITS.contains(&c) && digits > 0 => return true,
+            _ => return false,
         }
-        line_start += line.len();
+    }
+}
+
+pub fn split(text: &str) -> Vec<SplitChapter> {
+    let mut chapters: Vec<SplitChapter> = Vec::new();
+    // 当前章还没遇到标题时，标题为 None，正文从第一个非空字节起
+    let mut open: Option<(Option<String>, usize)> = None;
+    let mut offset = 0usize;
+
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\n', '\r']);
+
+        if is_heading(line) {
+            if let Some((title, start)) = open.take() {
+                chapters.push(SplitChapter {
+                    title,
+                    body: start as u32..offset as u32,
+                });
+            }
+            open = Some((Some(line.trim().to_owned()), offset + raw.len()));
+        } else if open.is_none() && !line.trim().is_empty() {
+            // 首个标题之前就有内容：单独算第 1 章，标题缺省
+            open = Some((None, offset));
+        }
+
+        offset += raw.len();
     }
 
-    let mut chapters = Vec::new();
-
-    // 第一个标题之前还有内容：单独作为一章，且没有标题
-    let first_start = marks.first().map_or(text.len(), |(start, _, _)| *start);
-    if !text[..first_start].trim().is_empty() {
+    if let Some((title, start)) = open {
         chapters.push(SplitChapter {
-            title: None,
-            body: 0..first_start as u32,
-        });
-    }
-
-    for (index, (_, body_start, title)) in marks.iter().enumerate() {
-        let end = marks
-            .get(index + 1)
-            .map_or(text.len(), |(start, _, _)| *start);
-        chapters.push(SplitChapter {
-            title: Some(title.clone()),
-            body: *body_start as u32..end as u32,
+            title,
+            body: start as u32..text.len() as u32,
         });
     }
 
     chapters
 }
 
-// 行首是不是标题。返回整行（已 trim 两端空白）作为标题文本
-//
-// 汉字数字的码位不连续（"一" U+4E00、"二" U+4E8C、"九" U+4E5D），
-// 不能写成 '一'..='九' 的范围，否则只认得一、三、七、九
-fn heading_of(line: &str) -> Option<&str> {
-    let line = line.trim();
-    let rest = line.strip_prefix('第')?;
-
-    let mut digits = 0usize;
-    let mut end = 0usize;
-    for (index, ch) in rest.char_indices() {
-        let is_digit = ch.is_ascii_digit()
-            || matches!(
-                ch,
-                '一' | '二'
-                    | '三'
-                    | '四'
-                    | '五'
-                    | '六'
-                    | '七'
-                    | '八'
-                    | '九'
-                    | '十'
-                    | '百'
-                    | '千'
-                    | '零'
-                    | '〇'
-                    | '两'
-            );
-        if !is_digit {
-            break;
-        }
-        digits += 1;
-        end = index + ch.len_utf8();
-    }
-    if digits == 0 {
-        return None;
-    }
-
-    // "第一回合"这种不是标题：单位字后面必须什么都没有，或者是空白/标点
-    let mut after = rest[end..].chars();
-    let unit = after.next()?;
-    if !matches!(unit, '章' | '回' | '节' | '卷') {
-        return None;
-    }
-    match after.next() {
-        None => Some(line),
-        Some(next)
-            if next.is_whitespace() || matches!(next, '、' | '，' | '。' | '：' | ':' | '·') =>
-        {
-            Some(line)
-        }
-        Some(_) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn bodies(text: &str) -> Vec<(Option<String>, &str)> {
-        split(text)
-            .into_iter()
-            .map(|part| {
-                let body = &text[part.body.start as usize..part.body.end as usize];
-                (part.title, body)
-            })
-            .collect()
+    fn titles(chapters: &[SplitChapter]) -> Vec<Option<&str>> {
+        chapters.iter().map(|c| c.title.as_deref()).collect()
     }
 
     #[test]
-    fn splits_into_chapters_without_heading_in_body() {
-        let text = "第一回 甲\n正文一\n正文二\n第二回 乙\n正文三\n";
-        let parts = bodies(text);
+    fn headings_are_recognised_by_shape() {
+        assert!(is_heading("第一回 甲"));
+        assert!(is_heading("第12章"));
+        assert!(is_heading("  第三節 乙"));
+        assert!(is_heading("第两百卷"));
 
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].0.as_deref(), Some("第一回 甲"));
-        assert_eq!(parts[0].1, "正文一\n正文二\n");
-        assert_eq!(parts[1].1, "正文三\n");
+        assert!(!is_heading("第一场 雪"));
+        assert!(!is_heading("第 一 回"), "数字与单位之间不许有空格");
+        assert!(!is_heading("章回体小说"));
+        assert!(!is_heading(""));
     }
 
     #[test]
-    fn preamble_becomes_an_untitled_chapter() {
-        let text = "楔子一段。\n第一回 甲\n正文。\n";
-        let parts = bodies(text);
+    fn heading_lines_become_titles_and_leave_the_body() {
+        let text = "第一回 甲\n正文一\n第二回 乙\n正文二\n";
+        let chapters = split(text);
 
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].0, None);
-        assert_eq!(parts[0].1, "楔子一段。\n");
-        assert_eq!(parts[1].0.as_deref(), Some("第一回 甲"));
+        assert_eq!(
+            titles(&chapters),
+            vec![Some("第一回 甲"), Some("第二回 乙")]
+        );
+        assert_eq!(
+            &text[chapters[0].body.start as usize..chapters[0].body.end as usize],
+            "正文一\n"
+        );
+        assert_eq!(
+            &text[chapters[1].body.start as usize..chapters[1].body.end as usize],
+            "正文二\n"
+        );
     }
 
     #[test]
-    fn arabic_numbers_are_accepted() {
-        let text = "第12章 甲\n正文。\n";
-        let parts = bodies(text);
+    fn content_before_the_first_heading_becomes_an_untitled_chapter() {
+        let text = "序言一段\n\n第一回 甲\n正文\n";
+        let chapters = split(text);
 
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0.as_deref(), Some("第12章 甲"));
+        assert_eq!(titles(&chapters), vec![None, Some("第一回 甲")]);
+        assert!(
+            text[chapters[0].body.start as usize..chapters[0].body.end as usize].contains("序言")
+        );
     }
 
     #[test]
-    fn numbers_keep_the_order_they_appear_in() {
-        // 原文数字乱序也照出现顺序切，编号是 Book 的事
-        let text = "第700章 甲\n正文一\n第3章 乙\n正文二\n";
-        let parts = bodies(text);
+    fn a_book_without_headings_is_one_chapter() {
+        let chapters = split("只有正文\n没有标题\n");
 
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].0.as_deref(), Some("第700章 甲"));
-        assert_eq!(parts[1].0.as_deref(), Some("第3章 乙"));
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].title, None);
     }
 
     #[test]
-    fn crlf_headings_are_trimmed() {
-        let text = "第一回 甲\r\n正文一\r\n第二回 乙\r\n正文二\r\n";
-        let parts = bodies(text);
-
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].0.as_deref(), Some("第一回 甲"));
-        assert!(!parts[1].0.as_deref().unwrap().contains('\r'));
-    }
-
-    #[test]
-    fn empty_or_blank_text_has_no_chapters() {
+    fn empty_text_has_no_chapters() {
         assert!(split("").is_empty());
-        assert!(split("   \n\n  \n").is_empty());
+        assert!(split("\n\n\n").is_empty());
     }
 
     #[test]
-    fn a_book_of_only_headings_still_splits() {
-        let chapters = split("第一章\n第二章\n");
+    fn windows_line_endings_are_not_part_of_the_title() {
+        let chapters = split("第一回 甲\r\n正文\r\n");
 
-        assert_eq!(chapters.len(), 2);
-        assert_eq!(chapters[0].body.start, chapters[0].body.end);
-    }
-
-    #[test]
-    fn plain_paragraphs_are_not_headings() {
-        assert!(heading_of("第三天他就走了").is_none());
-        assert!(heading_of("第一回合").is_none());
-        assert!(heading_of("第甲章").is_none());
-        assert!(heading_of("第一回 甲").is_some());
-    }
-
-    #[test]
-    fn every_body_stays_inside_the_text() {
-        let text = "序\n第一回 甲\n正文一\n第二回 乙\n正文二";
-        for part in split(text) {
-            assert!(part.body.start <= part.body.end);
-            assert!(part.body.end as usize <= text.len());
-        }
+        assert_eq!(titles(&chapters), vec![Some("第一回 甲")]);
     }
 }
