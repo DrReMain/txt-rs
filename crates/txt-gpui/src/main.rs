@@ -1,61 +1,41 @@
-// wasm 下入口是 wasm_bindgen(start)，不是 fn main
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(target_family = "wasm", no_main)]
 
-mod assets;
-mod chrome;
-
-use assets::Assets;
-use gpui::{App, Context, Window, div, prelude::*, rgb};
+use anyhow::Result;
+use gpui::{App, AppContext as _};
 use gpui_platform::application;
 
-use assets::FONT_FAMILY;
+use txt_gpui::assets::{self, Assets};
 
-struct Root;
+fn bootstrap(cx: &mut App) -> Result<()> {
+    assets::register_fonts(cx);
+    txt_gpui::ThemeState::init(cx);
+    txt_gpui::actions::bind(cx);
 
-impl Render for Root {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .font_family(FONT_FAMILY)
-            // 标题栏在 Windows / macOS 上是自绘的，在 Web 上是 0 高度
-            .child(chrome::titlebar(window))
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(0xffffff))
-                    .text_3xl()
-                    .child("正文区"),
-            )
-    }
-}
+    let options = txt_gpui::ui::window::options(cx, "txt");
+    cx.open_window(options, |window, cx| {
+        let root = cx.new(txt_gpui::app::Root::new);
+        let focus_handle = root.read(cx).focus_handle();
+        window.focus(&focus_handle, cx);
+        root
+    })?;
 
-fn load_bundled_fonts(cx: &mut App) {
-    cx.text_system()
-        .add_fonts(assets::fonts())
-        .expect("failed to load bundled fonts");
-}
-
-fn open_root(cx: &mut App) {
-    load_bundled_fonts(cx);
-
-    let options = chrome::window_options(cx);
-    cx.open_window(options, |_window, cx| cx.new(|_cx| Root))
-        .unwrap();
     cx.activate(true);
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn main() {
-    application().with_assets(Assets).run(open_root);
+fn main() -> Result<()> {
+    application().with_assets(Assets).run(|cx| {
+        if let Err(err) = bootstrap(cx) {
+            log::error!("启动失败：{err:#}");
+            cx.quit();
+        }
+    });
+    Ok(())
 }
 
-// Web 端：由浏览器驱动帧，所以用 run_embedded。
+// Web 端：由浏览器驱动帧，所以用 run_embedded
 // 它返回的句柄必须一直持有，drop 掉整个 app 就没了
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
@@ -67,6 +47,11 @@ pub fn start() {
     }
 
     gpui_platform::web_init();
-    let handle = application().with_assets(Assets).run_embedded(open_root);
+    let handle = application().with_assets(Assets).run_embedded(|cx| {
+        if let Err(err) = bootstrap(cx) {
+            log::error!("启动失败：{err:#}");
+            cx.quit();
+        }
+    });
     APP.with(|cell| *cell.borrow_mut() = Some(handle));
 }

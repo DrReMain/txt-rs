@@ -1,8 +1,13 @@
+/.idea/
+/.vscode/
+
 /target/
+/dist/
+/crates/*/dist/
+
 /tmp/
 /plan/
-/.vscode/
 /sample/
-dist/
+
 *.idx
 *.pdb

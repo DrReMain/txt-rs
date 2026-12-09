@@ -26,8 +26,12 @@
         margin: 0;
         height: 100%;
         overflow: hidden;
-        /* 和桌面端一致：底色先给深色，避免首帧白闪 */
-        background: #1a1a1a;
+      }
+      body {
+        /* 唯一的底色真相：桌面端的主题色由 Rust 侧给，web 端用这个变量兜首帧，
+           避免白闪。换主题时改这一个值即可。 */
+        --app-bg: #16161a;
+        background: var(--app-bg);
       }
       /* gpui_web 会把 canvas 插到 body，这里让它铺满 */
       canvas {
