@@ -74,4 +74,14 @@ impl Session {
     pub fn remember(&mut self, book: &BookId, percent: f32) {
         self.progress.insert(book.clone(), percent.clamp(0., 1.));
     }
+
+    // 落盘要能把进度一条条写出去。顺序不重要，写入方会自己排序或原样写出
+    pub fn progress_entries(&self) -> impl Iterator<Item = (&BookId, f32)> {
+        self.progress.iter().map(|(book, percent)| (book, *percent))
+    }
+
+    // 书被删了，它的进度也该跟着没了：留着就是一条永远读不到的孤魂
+    pub fn forget(&mut self, book: &BookId) {
+        self.progress.remove(book);
+    }
 }

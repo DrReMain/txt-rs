@@ -25,12 +25,7 @@ pub struct MockLibrary {
 impl MockLibrary {
     pub fn new() -> Self {
         Self {
-            books: vec![
-                Book::new("红楼梦", HONGLOU),
-                Book::new("西游记", XIYOU),
-                Book::new("儒林外史", RULIN),
-                Book::new("极端样本", EXTREME),
-            ],
+            books: seed_books(),
         }
     }
 
@@ -53,6 +48,17 @@ impl Default for MockLibrary {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// 四本合成样本本身。落盘的书库第一次启动时用它们播种，
+// 于是"第一次打开有书看"这件事不依赖内存假数据
+pub fn seed_books() -> Vec<Book> {
+    vec![
+        Book::new("红楼梦", HONGLOU),
+        Book::new("西游记", XIYOU),
+        Book::new("儒林外史", RULIN),
+        Book::new("极端样本", EXTREME),
+    ]
 }
 
 impl LibraryStore for MockLibrary {
@@ -92,6 +98,21 @@ impl LibraryStore for MockLibrary {
             self.books.push(book);
         }
         Some(entry)
+    }
+
+    // 内存书库删书：账目和正文在同一个 Vec 里，一起还回去
+    fn remove(&mut self, book: &BookId) -> Option<BookEntry> {
+        let index = self
+            .books
+            .iter()
+            .position(|candidate| &candidate.id() == book)?;
+        let gone = self.books.remove(index);
+        Some(BookEntry {
+            id: gone.id(),
+            title: gone.title().to_owned(),
+            chapters: gone.chapter_count(),
+            bytes: gone.bytes(),
+        })
     }
 }
 

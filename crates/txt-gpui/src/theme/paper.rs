@@ -22,6 +22,11 @@ impl PaperKind {
             Self::Rice => "rice",
         }
     }
+
+    // 落盘的偏好要能读回来。认不出就当没写过，交给调用方回落到默认纸
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.code() == code)
+    }
 }
 
 // 纸纹的生成参数。tile 是 512×512 的无缝位图，见 ui/grain.rs

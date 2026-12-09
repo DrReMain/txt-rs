@@ -32,6 +32,12 @@ impl Library {
         self.store.list()
     }
 
+    // 删书。`None` 说明没这本书，或数据源只读；成功时把账目交出去，
+    // 调用方靠它写回执（"已删除《xxx》"）和清掉这本书的进度
+    pub fn remove(&mut self, book: &BookId) -> Option<BookEntry> {
+        self.store.remove(book)
+    }
+
     pub fn toc(&self, book: &BookId) -> Vec<TocEntry> {
         self.store.toc(book)
     }

@@ -17,9 +17,19 @@ fn open_root(cx: &mut App) {
     chrome::install_app_menu(cx);
 
     let options = chrome::window_options(cx);
-    cx.open_window(options, |window, cx| cx.new(|cx| Root::new(window, cx)))
-        .unwrap();
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| Root::boot(window, cx, boot()))
+    })
+    .unwrap();
     cx.activate(true);
+}
+
+// 桌面端落盘，web 端只有内存：浏览器里还没有 IndexedDB 这条接缝
+fn boot() -> app::Boot {
+    #[cfg(not(target_family = "wasm"))]
+    return app::Boot::Disk(app::storage::default_root());
+    #[cfg(target_family = "wasm")]
+    return app::Boot::Memory;
 }
 
 #[cfg(not(target_family = "wasm"))]

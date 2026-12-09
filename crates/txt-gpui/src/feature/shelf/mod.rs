@@ -54,10 +54,11 @@ impl Notice {
     }
 }
 
-// 书库只负责"用户点了哪本书 / 点了导入"，不关心导航怎么走
+// 书库只负责"用户点了哪本书 / 点了导入 / 确认了删除"，不关心导航怎么走
 pub enum ShelfEvent {
     Open(BookId),
     Import,
+    Remove(BookId),
 }
 
 // 滚动交给 gpui 自己的滚动容器：`overflow_y_scroll` + `track_scroll`。
@@ -68,6 +69,9 @@ pub struct ShelfView {
     books: Vec<ShelfBook>,
     scroll: ScrollHandle,
     notice: Option<Notice>,
+    // 正在问"真的要删这本吗"：确认就摆在卡片自己身上，不另开浮层。
+    // 删书是不可撤销的，多这一步比一个能撤销的撤销栈便宜得多
+    pending: Option<BookId>,
 }
 
 impl EventEmitter<ShelfEvent> for ShelfView {}
@@ -78,13 +82,46 @@ impl ShelfView {
             books,
             scroll: ScrollHandle::new(),
             notice: None,
+            pending: None,
         }
     }
 
     // 回书库时进度可能变了：只换数据，滚动位置不动
     pub fn set_books(&mut self, books: Vec<ShelfBook>, cx: &mut Context<Self>) {
         self.books = books;
+        // 确认条挂在哪本书上不再有意义时就自己消失
+        if let Some(pending) = &self.pending
+            && !self.books.iter().any(|book| &book.entry.id == pending)
+        {
+            self.pending = None;
+        }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<&BookId> {
+        self.pending.as_ref()
+    }
+
+    fn ask_remove(&mut self, book: BookId, cx: &mut Context<Self>) {
+        self.pending = Some(book);
+        cx.notify();
+    }
+
+    fn cancel_remove(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_none() {
+            return;
+        }
+        self.pending = None;
+        cx.notify();
+    }
+
+    fn confirm_remove(&mut self, cx: &mut Context<Self>) {
+        let Some(book) = self.pending.take() else {
+            return;
+        };
+        cx.notify();
+        cx.emit(ShelfEvent::Remove(book));
     }
 
     // 导入回执：只说一句话，不改变布局（顶栏中间那一格）
@@ -267,7 +304,8 @@ impl Render for ShelfView {
 }
 
 impl ShelfView {
-    // 一张书卡：封面（书名最多两行居中）+ 账目行
+    // 一张书卡：封面（书名最多两行居中）+ 账目行。
+    // 待删时封面换成确认条：删书就这么一步，不另开弹窗
     fn card(
         &self,
         index: usize,
@@ -277,67 +315,166 @@ impl ShelfView {
     ) -> impl IntoElement + use<> {
         let entry = &book.entry;
         let id = entry.id.clone();
+        let open_id = id.clone();
+        let remove_id = id.clone();
         // 选择器用序号：书号是内容哈希，写进 selector 既长又读不出顺序
         let ordinal = index + 1;
         let meta = format!("{} 章 · {}", entry.chapters, size_of(entry.bytes));
         let progress = self.progress_label(book);
         let title_id = format!("book-{ordinal}-title");
         let cover_id = format!("book-{ordinal}-cover");
+        let ask_id = format!("book-{ordinal}-ask");
+        let cancel_sel = format!("book-{ordinal}-cancel");
+        let remove_sel = format!("book-{ordinal}-remove");
         let hover_bg = shell.surface_raised;
         let accent_ring = shell.accent_ring;
         let muted = shell.text_muted;
+        let danger = shell.danger;
+        let pending = self.pending.as_ref() == Some(&id);
+
+        let cover = div()
+            // `on_click` 只挂在 stateful 元素上，这个 id 是热区的身份，不进选择器
+            .id(ElementId::Name(format!("book-{ordinal}-hit").into()))
+            .debug_selector(move || cover_id.clone())
+            .w_full()
+            .h(px(COVER_H))
+            .p(px(tokens::S5))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .rounded(px(tokens::R_CARD))
+            .bg(shell.surface)
+            .border(px(1.))
+            .border_color(shell.border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).border_color(accent_ring))
+            // 确认条开着时封面不再响应点击：那两个按钮各自是独立热区
+            .when(!pending, |el| {
+                el.on_click(cx.listener(move |_this, _ev, _window, cx| {
+                    cx.emit(ShelfEvent::Open(open_id.clone()));
+                }))
+            });
+
+        let cover = if pending {
+            cover.child(
+                div()
+                    .debug_selector(move || ask_id.clone())
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(tokens::S4))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .text_center()
+                            .line_clamp(2)
+                            .child("删除这本书？"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::S3))
+                            .child(
+                                // 取消：把确认条收回去，卡片恢复原样
+                                div()
+                                    .id(ElementId::Name(cancel_sel.clone().into()))
+                                    .debug_selector(move || cancel_sel.clone())
+                                    .h(px(28.))
+                                    .px(px(tokens::S4))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(tokens::R_PILL))
+                                    .bg(hover_bg)
+                                    .text_xs()
+                                    .text_color(shell.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.cancel_remove(cx);
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(remove_sel.clone().into()))
+                                    .debug_selector(move || remove_sel.clone())
+                                    .h(px(28.))
+                                    .px(px(tokens::S4))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(tokens::R_PILL))
+                                    .bg(danger.opacity(0.16))
+                                    .text_xs()
+                                    .text_color(danger)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(danger.opacity(0.26)))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        let _ = &remove_id;
+                                        this.confirm_remove(cx);
+                                    }))
+                                    .child("删除"),
+                            ),
+                    ),
+            )
+        } else {
+            // 书名带：固定两行高、垂直居中。超出这一带的部分由 `overflow_hidden` 裁掉，
+            // 不把"折了几行"这件事交给文本引擎
+            cover.child(
+                div()
+                    .debug_selector(move || title_id.clone())
+                    .w_full()
+                    .h(px(TITLE_H))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .text_lg()
+                            .text_center()
+                            .text_color(shell.text)
+                            .line_height(px(TITLE_LINE))
+                            .line_clamp(TITLE_LINES as usize)
+                            .text_ellipsis()
+                            .child(entry.title.clone()),
+                    ),
+            )
+        };
+
+        // 删除入口放在账目行最右端，和封面不重叠：gpui 会把落在同一个点上的 hitbox
+        // 全部派发一遍，靠 stop_propagation 收场很脆；分开成两块热区就没有这个问题。
+        // 平时压淡，不做"悬停才出现"——看不见的按钮等于没有按钮
+        let delete_button = div()
+            .id(ElementId::Name(format!("book-{ordinal}-del").into()))
+            .debug_selector(move || format!("book-{ordinal}-del"))
+            .size(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(tokens::R_PILL))
+            .text_sm()
+            .text_color(muted.opacity(0.6))
+            .cursor_pointer()
+            .hover(move |s| s.text_color(danger).bg(danger.opacity(0.16)))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.ask_remove(id.clone(), cx);
+            }))
+            .child("×");
 
         div()
-            .id(ElementId::Name(format!("book-{ordinal}").into()))
             .debug_selector(move || format!("book-{ordinal}"))
             .w(px(CARD_W))
             .h(px(CARD_H))
             .flex_none()
             .flex()
             .flex_col()
-            .cursor_pointer()
-            .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                cx.emit(ShelfEvent::Open(id.clone()));
-            }))
-            .child(
-                div()
-                    .debug_selector(move || cover_id.clone())
-                    .w_full()
-                    .h(px(COVER_H))
-                    .p(px(tokens::S5))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(tokens::R_CARD))
-                    .bg(shell.surface)
-                    .border(px(1.))
-                    .border_color(shell.border)
-                    .hover(move |s| s.bg(hover_bg).border_color(accent_ring))
-                    // 书名带：固定两行高、垂直居中。超出这一带的部分由 `overflow_hidden` 裁掉，
-                    // 不把"折了几行"这件事交给文本引擎
-                    .child(
-                        div()
-                            .debug_selector(move || title_id.clone())
-                            .w_full()
-                            .h(px(TITLE_H))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_lg()
-                                    .text_center()
-                                    .text_color(shell.text)
-                                    .line_height(px(TITLE_LINE))
-                                    .line_clamp(TITLE_LINES as usize)
-                                    .text_ellipsis()
-                                    .child(entry.title.clone()),
-                            ),
-                    ),
-            )
+            .child(cover)
             .child(
                 div()
                     .mt(px(META_GAP))
@@ -359,9 +496,17 @@ impl ShelfView {
                         div()
                             .flex_none()
                             .ml(px(tokens::S2))
-                            .text_xs()
-                            .text_color(muted.opacity(0.7))
-                            .child(progress),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::S2))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted.opacity(0.7))
+                                    .child(progress),
+                            )
+                            .when(!pending, |el| el.child(delete_button)),
                     ),
             )
     }

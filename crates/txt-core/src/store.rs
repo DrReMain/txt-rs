@@ -44,4 +44,10 @@ pub trait LibraryStore {
     fn insert(&mut self, _book: Book) -> Option<BookEntry> {
         None
     }
+
+    // 删掉一本书，返回它原来在书库里的位置（`None` 表示没这本书，或数据源只读）。
+    // 只删账目不动正文的实现是有 bug 的：删书的意义就是连正文一起还回去
+    fn remove(&mut self, _book: &BookId) -> Option<BookEntry> {
+        None
+    }
 }

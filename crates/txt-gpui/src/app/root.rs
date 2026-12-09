@@ -4,7 +4,7 @@ use gpui::{
     App, Context, DismissEvent, KeyDownEvent, PathPromptOptions, Subscription, Window, div,
     prelude::*, px,
 };
-use txt_core::{Cross, LibraryStore, mock::MockLibrary};
+use txt_core::{BookId, Cross, LibraryStore, mock::MockLibrary};
 
 use crate::assets::FONT_FAMILY;
 use crate::chrome;
@@ -81,14 +81,43 @@ pub struct Root {
     focus: gpui::FocusHandle,
     overlays: Overlays,
     revision: Revision,
+    // 数据目录：桌面端才有；`None` 表示这套状态只活在内存里（测试与 web）
+    home: Option<std::path::PathBuf>,
+    // 上次落盘时的进度：只有真走过一页才写盘，别每帧都碰一次文件
+    saved_percent: Option<f32>,
     _subscriptions: Vec<Subscription>,
+}
+
+// 一套状态从哪来。视图构造只认这一个入口，
+// 于是"磁盘上的书库"与"内存假书库"在测试里可以随手互换
+pub enum Boot {
+    // 假数据，不碰文件系统
+    Memory,
+    // 真书库：索引 + 正文 + 偏好进度都落在 `home` 下
+    #[cfg(not(target_family = "wasm"))]
+    Disk(std::path::PathBuf),
 }
 
 impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store: Box<dyn LibraryStore> = Box::new(MockLibrary::new());
+        Self::boot(window, cx, Boot::Memory)
+    }
+
+    pub fn boot(window: &mut Window, cx: &mut Context<Self>, boot: Boot) -> Self {
+        let (store, session, home): (Box<dyn LibraryStore>, Session, Option<_>) = match boot {
+            Boot::Memory => (Box::new(MockLibrary::new()), Session::new(), None),
+            #[cfg(not(target_family = "wasm"))]
+            Boot::Disk(root) => match super::storage::open_store(&root) {
+                Ok(store) => (store, super::storage::load_session(&root), Some(root)),
+                // 读不了盘就退回内存书库：能看能读，只是不留痕
+                Err(err) => {
+                    eprintln!("[storage] 打不开书库 {root:?}：{err}");
+                    (Box::new(MockLibrary::new()), Session::new(), None)
+                }
+            },
+        };
         let library = Library::new(store);
-        let session = Session::new();
+        let revision = Revision::default();
 
         let shelf = cx.new(|cx| ShelfView::new(library.shelf_books(&session), cx));
         let reading = cx.new(ReadingView::new);
@@ -117,6 +146,8 @@ impl Root {
                 }
                 // 导入：界面向数据层要一本新书，平台差异（选文件）收在这一处
                 ShelfEvent::Import => this.begin_import(window, cx),
+                // 删书：数据层先删，再把库、进度、回执、盘各刷一遍
+                ShelfEvent::Remove(book) => this.remove_book(book, cx),
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -137,7 +168,9 @@ impl Root {
             reading,
             focus: cx.focus_handle(),
             overlays: Overlays::default(),
-            revision: Revision::default(),
+            revision,
+            home,
+            saved_percent: None,
             _subscriptions: subscriptions,
         }
     }
@@ -197,6 +230,19 @@ impl Root {
         self.shelf.update(cx, |view, cx| view.set_books(books, cx));
     }
 
+    // 把偏好与进度写回数据目录。内存模式下这是个空操作。
+    // 失败只记一行日志：读不了写不了也不该打断阅读
+    fn persist(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(root) = &self.home
+            && let Err(err) = super::storage::save_session(root, &self.session)
+        {
+            eprintln!("[storage] 写不了阅读状态：{err}");
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = &self.home;
+    }
+
     // 导入入口：先弹平台的文件选择器，选完在后台读盘解码，最后回主线程收书。
     // 平台差异（桌面弹框 / web 不支持）只有这一处，视图只管发一个 `Import` 意图
     fn begin_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -243,6 +289,8 @@ impl Root {
         }
         if added > 0 {
             self.refresh_shelf(cx);
+            // 书库的索引已经由 `insert` 写盘，这里只在有变化时顺手刷一遍状态
+            self.persist();
         }
 
         let notice = match (added, failed.first()) {
@@ -268,11 +316,30 @@ impl Root {
         cx.notify();
     }
 
+    // 删一本书。删是不可撤销的，所以确认这一步在书库里做完才走到这里；
+    // 到了这里就只剩"把四份状态一起对齐"：库、会话、界面、盘
+    fn remove_book(&mut self, book: &BookId, cx: &mut Context<Self>) {
+        let Some(entry) = self.library.remove(book) else {
+            return;
+        };
+        self.session.forget(book);
+        self.refresh_shelf(cx);
+        self.persist();
+
+        self.shelf.update(cx, |view, cx| {
+            view.set_notice(Notice::info(format!("已删除《{}》", entry.title)), cx)
+        });
+        self.revision.changed += 1;
+        cx.notify();
+    }
+
     pub fn back(&mut self, cx: &mut Context<Self>) {
         let Some(route) = self.router.back() else {
             return;
         };
         self.dismiss_all_now(cx);
+        // 离开阅读页是个天然的落盘点：进度与偏好一起写下去
+        self.persist();
         self.revision.changed += 1;
         cx.notify();
         self.enter(route, OpenAt::Top, cx);
@@ -326,6 +393,18 @@ impl Root {
         if let Some((book, _)) = self.router.place() {
             self.session.remember(&book, percent);
         }
+
+        // 进度只在"真走过一段"时写盘：翻一页就写等于每次都碰文件，
+        // 而按百分比判断又足够粗——差 0.5% 以内用户看不出区别
+        let moved = match self.saved_percent {
+            Some(saved) => (saved - percent).abs() > 0.005,
+            None => true,
+        };
+        if moved {
+            self.saved_percent = Some(percent);
+            self.persist();
+        }
+
         if let Some(bar) = self.overlays.bar.entity_cloned() {
             bar.update(cx, |bar, cx| bar.set_progress(title, percent, cx));
         }
@@ -525,6 +604,7 @@ impl Root {
     // 换纸：会话记一份给下次进阅读页用，阅读页自己立刻重绘
     fn pick_paper(&mut self, kind: PaperKind, cx: &mut Context<Self>) {
         if self.session.set_paper(kind) {
+            self.persist();
             self.revision.changed += 1;
             cx.notify();
             self.reading.update(cx, |view, cx| view.set_paper(kind, cx));
@@ -564,6 +644,7 @@ impl Root {
         if !self.session.set_font_size(size) {
             return;
         }
+        self.persist();
         self.revision.changed += 1;
         cx.notify();
         self.reading

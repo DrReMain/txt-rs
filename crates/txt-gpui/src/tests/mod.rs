@@ -1666,3 +1666,177 @@ fn importing_a_missing_file_reports_the_reason(cx: &mut TestAppContext) {
     let notice = shelf_notice(&cx, handle).expect("失败要有一句回执");
     assert!(notice.contains("读不了"), "{notice}");
 }
+// 落盘的目录：每个测试一个，跑完删掉
+struct TempHome(std::path::PathBuf);
+
+impl TempHome {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("txt-rs-home-{name}"));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_disk_app(
+    cx: &mut TestAppContext,
+    home: std::path::PathBuf,
+) -> (WindowHandle<Root>, VisualTestContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update(|cx| {
+        cx.text_system()
+            .add_fonts(crate::assets::fonts())
+            .expect("failed to load bundled fonts");
+    });
+
+    let handle = cx.open_window(size(px(1280.), px(720.)), move |window, cx| {
+        Root::boot(window, cx, app::Boot::Disk(home.clone()))
+    });
+    let visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    (handle, visual)
+}
+
+// 重启之后书与进度都还在：这是落盘最核心的一条
+#[gpui::test]
+fn the_shelf_and_the_progress_survive_a_restart(cx: &mut TestAppContext) {
+    let home = TempHome::new("restart");
+
+    // 第一次启动：书库是播种出来的四本，翻几页再退出
+    let (handle, mut visual) = open_disk_app(cx, home.path());
+    let books = visual.read(|app| handle.read(app).unwrap().library().entries().len());
+    assert_eq!(books, 4, "第一次启动要播种四本样本");
+
+    let first = visual.read(|app| handle.read(app).unwrap().library().entries()[0].id.clone());
+    let center = center_of(&mut visual, "book-1");
+    visual.simulate_click(center, Modifiers::none());
+    visual.run_until_parked();
+    for _ in 0..3 {
+        visual.simulate_keystrokes("right");
+        visual.run_until_parked();
+    }
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 盘上确实写下了进度（不等第二次启动来证明）
+    let percent = app::storage::load_session(&home.path())
+        .progress(&first)
+        .expect("翻过页就该有进度");
+    assert!(percent > 0., "进度没写下去：{percent}");
+
+    // 第二次启动：同一个 app 里再开一个窗口，就是"再启一次"
+    let mut app_cx = visual.cx;
+    let (handle2, cx2) = open_disk_app(&mut app_cx, home.path());
+    let restored = cx2.read(|app| {
+        let root = handle2.read(app).unwrap();
+        (
+            root.library().entries().len(),
+            root.session().progress(&first),
+        )
+    });
+    assert_eq!(restored.0, 4, "重开之后书要还在");
+    assert_eq!(restored.1, Some(percent), "重开之后进度要还在");
+}
+
+// 删书要先问一句：点 × 只出确认条，点"取消"什么都没发生，点"删除"才真的少一本
+#[gpui::test]
+fn deleting_a_book_asks_before_it_goes(cx: &mut TestAppContext) {
+    let (handle, mut visual) = open_app(cx);
+    let before = shelf_book_count(&visual, handle);
+    let history = history_len(&visual, handle);
+
+    // 点账目行右端的 ×：卡片还在，确认条出现，没有跳进阅读页
+    let ask = center_of(&mut visual, "book-1-del");
+    visual.simulate_click(ask, Modifiers::none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("book-1-ask").is_some(), "要出确认条");
+    assert_eq!(shelf_book_count(&visual, handle), before, "确认前不能删");
+    assert_eq!(history_len(&visual, handle), history, "点 × 不该打开这本书");
+
+    // 取消：确认条收回，卡片恢复
+    let cancel = center_of(&mut visual, "book-1-cancel");
+    visual.simulate_click(cancel, Modifiers::none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("book-1-ask").is_none());
+    assert_eq!(shelf_book_count(&visual, handle), before, "取消不能删");
+
+    // 再来一次并确认
+    let ask = center_of(&mut visual, "book-1-del");
+    visual.simulate_click(ask, Modifiers::none());
+    visual.run_until_parked();
+    let remove = center_of(&mut visual, "book-1-remove");
+    visual.simulate_click(remove, Modifiers::none());
+    visual.run_until_parked();
+
+    assert_eq!(
+        shelf_book_count(&visual, handle),
+        before - 1,
+        "确认之后少一本"
+    );
+    let notice = shelf_notice(&visual, handle).expect("删完要给一句回执");
+    assert!(notice.contains("已删除"), "回执要说明删了哪本：{notice}");
+    assert_eq!(
+        history_len(&visual, handle),
+        history,
+        "删书之后还该停在书库"
+    );
+}
+
+// 删掉的书不能带着进度留在 state.tsv 里，也不能在下次启动时复活
+#[gpui::test]
+fn deleting_a_book_also_drops_its_progress_on_disk(cx: &mut TestAppContext) {
+    let home = TempHome::new("delete-disk");
+
+    let (handle, mut visual) = open_disk_app(cx, home.path());
+    let first = visual.read(|app| handle.read(app).unwrap().library().entries()[0].id.clone());
+
+    // 先读一点，攒出一条进度
+    let center = center_of(&mut visual, "book-1");
+    visual.simulate_click(center, Modifiers::none());
+    visual.run_until_parked();
+    for _ in 0..3 {
+        visual.simulate_keystrokes("right");
+        visual.run_until_parked();
+    }
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(
+        app::storage::load_session(&home.path())
+            .progress(&first)
+            .is_some(),
+        "删之前该先有进度"
+    );
+
+    // 回书库删掉它（中间热区弹出胶囊，再点"返回"，和真实操作一样）
+    let center_zone = center_of(&mut visual, "zone-center");
+    visual.simulate_click(center_zone, Modifiers::none());
+    visual.run_until_parked();
+    let back = center_of(&mut visual, "reader-back");
+    visual.simulate_click(back, Modifiers::none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("shelf-page").is_some(), "要回到书库");
+    let ask = center_of(&mut visual, "book-1-del");
+    visual.simulate_click(ask, Modifiers::none());
+    visual.run_until_parked();
+    let remove = center_of(&mut visual, "book-1-remove");
+    visual.simulate_click(remove, Modifiers::none());
+    visual.run_until_parked();
+
+    let saved = app::storage::load_session(&home.path());
+    assert!(saved.progress(&first).is_none(), "删书要把它的进度一起带走");
+
+    // 再启一次：书不该复活
+    let mut app_cx = visual.cx;
+    let (handle2, cx2) = open_disk_app(&mut app_cx, home.path());
+    let after = cx2.read(|app| handle2.read(app).unwrap().library().entries().len());
+    assert_eq!(after, 3, "重开之后只剩三本");
+}
